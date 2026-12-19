@@ -3,7 +3,7 @@
 A plugin for GTA VI that lays the game's own race arrows on the road along your GPS route, so you can follow the route
 without watching the minimap. It runs on [ViceHook](https://github.com/0x000NULL/vicehook) and needs no other mod.
 
-Version 0.9.1. It works with **one game build only** (Xbox Series title build 1794606036). On any other build it
+Version 0.9.2. It works with **one game build only** (Xbox Series title build 1794606036). On any other build it
 does not start, and says why in its log.
 
 Up to 0.8.0 Route Arrows was an add-on for [Kerosene](https://github.com/ACDevkit/Kerosene). It no longer is one. If
@@ -23,15 +23,15 @@ you use Kerosene as well, read [If you also use Kerosene](#if-you-also-use-keros
 - They pulse in a wave that runs away from you. The wave can keep the same pace against you however fast you drive,
   run at one speed along the road, or be off.
 - Ten colours, all taken from the game's own colour table, so they follow its colour-blind settings. Each kind of
-  route has its own: Route on your waypoint's route and Race pink on a mission's and a race's by default, the
+  route has its own: Route Blue on your waypoint's route and Race Pink on a mission's and a race's by default, the
   minimap's colours for them.
 - When you change lanes, the first few arrows can start in front of you and lead you back onto the route.
 - Where the game's own route line steps from one lane to the next, the arrows lead across over up to 40 m of road.
 - Dimmer arrows show where a later part of the route passes close by, such as the other side of a divided road.
 - Where the route passes over or under itself, in a multi-storey car park or on a road over the road it came along,
   the arrows stay on their own level, and the dimmer ones show only a part of the route within 2 m of your height.
-- The arrows show only while you are in a vehicle, and fade out when you have stood still for 10 seconds. Both can be
-  switched off.
+- The arrows show only while you are in a vehicle, and fade out when you have stood still for 10 seconds. The time
+  can be set from 2 to 30 seconds, and both can be switched off.
 
 ## Install
 
@@ -78,6 +78,7 @@ own values, so the arrows on a race's route can look and behave differently from
 | Change tab | Q, E | LB, RB (L1, R1) |
 | Choose a row | Up, Down | D-pad up, down |
 | Change it | Left, Right | D-pad left, right |
+| Keep a row the same on all three tabs, or end that | Enter | A (Cross) |
 | Set a new menu key (About tab) | Enter | A (Cross) |
 | Close the menu | the menu key, Esc or Backspace | B (Circle) |
 
@@ -93,6 +94,13 @@ A controller works in the menu when ViceHook can read it: Xbox controllers, and 
 shows as one; under larp, also the controllers larp reads itself, PlayStation ones among them. A controller that
 ViceHook cannot read does nothing in the menu. The keyboard always works.
 
+**Synced rows.** Enter (or A) on a row of Waypoint, Missions or Races syncs that row: its value in the tab you are
+on goes to the other two kinds of route, and from then on a change of it in any of the three tabs changes all three.
+A synced row shows a small link sign (two chain links joined by a bar) at its right end, in all three tabs. Enter (or
+A) on it again ends that: the three keep the value they have and change apart again. With no settings file yet (a
+first install), every row but Show Arrows and Colour starts synced, so one change sets all three kinds of route; a
+settings file from an earlier version keeps its rows unsynced until you sync them.
+
 **The About tab** shows the menu key, the plugin's version, the ViceHook it runs on, the names of its settings file
 and its log, and its home page. Its first line, **Menu Key**, changes the key that opens the menu. Press Enter (or A)
 on it, then the new key on the keyboard, with no Shift, Ctrl, Alt or Windows key held. Esc, Backspace or B leaves the
@@ -100,28 +108,41 @@ key as it is. The menu's own keys (Q and E among them), Shift, Ctrl, Alt, the Wi
 keys cannot be the menu key.
 
 The values and the menu key are kept in `RouteArrows.ini`, beside `RouteArrows.asi`. In that file `Menu Key`, at the
-top, names the key, for example `Menu Key = Home`. Below it the sections `[Waypoint]`, `[Missions]` and `[Races]` each
-hold one kind of route's rows. Edit the file with the game closed, or press **Insert** after you save it.
+top, names the key, for example `Menu Key = Home`. `Synced Settings`, also at the top, names the synced rows with
+commas between, for example `Synced Settings = Draw Distance, Spacing`, or says `None`. Below them the sections
+`[Waypoint]`, `[Missions]` and `[Races]` each hold one kind of route's rows; a synced row has the same value in all
+three. Edit the file with the game closed, or press **Insert** after you save it. A file with the names the rows
+and choices had before 0.9.2 is still read, and is written again at once with the present names; where it says
+`Pulse = Matches Your Speed`, the old default, Pulse becomes Follows Music.
 
 | Row | Choices | Default |
 |---|---|---|
 | Show Arrows | on, off | on |
-| Colour | Route, White, Yellow, Orange, Red, Pink, Purple, Blue, Green, Race pink | Route on Waypoint, Race pink on Missions and Races |
+| Colour | Route Blue, White, Yellow, Orange, Red, Pink, Purple, Blue, Green, Race Pink | Route Blue on Waypoint, |
+| | | Race Pink on Missions and Races |
 | Size | 1 to 5 | 2 (about 1.4 m wide) |
 | Tilt | 0 to 80 degrees | 0 (flat on the road) |
-| Pulse | Off, Matches Your Speed, Constant | Matches Your Speed |
-| Distance | 50 to 600 m | 200 m |
+| Pulse | Off, Steady, Follows Speed, Follows Music | Follows Music |
+| Draw Distance | 50 to 600 m | 200 m |
 | Spacing | 3 to 10 m | 5 m |
-| Lane Changes | Nudge Me Over, Follow The Route, Calm | Nudge Me Over |
-| Nearby Route Hints | on, off | on |
+| Lane Changes | Lead Me Back, Quick Shift, Slow Shift | Lead Me Back |
+| Route Preview | Off, or within 20 to 150 m | 60 m |
 | Only In A Vehicle | on, off | on |
-| Fade When Stopped | on, off | on |
+| Fade When Stopped | Off, or after 2 to 30 s | 10 s |
 
-**Lane Changes.** Nudge Me Over: the first few arrows start in front of you and lead you onto the route, and the rest
-move when the game's route does. Follow The Route: they move when the game's route moves. Calm: they wait until the
+**Lane Changes.** Lead Me Back: the first few arrows start in front of you and lead you onto the route, and the rest
+move when the game's route does. Quick Shift: they move when the game's route moves. Slow Shift: they wait until the
 route has stayed in its new lane for two seconds, then glide over. When the arrows move, they go over one after
 another, the nearest first. Arrows that appear at the far end meanwhile continue the line where it still lies, and
 move over with the rest.
+
+**Pulse.** Follows Music, the default, sends the wave out from the front of your car on the beat of the music you
+hear: on every beat, every second beat or once a bar, so that one wave lasts from 0.6 to 1.5 seconds. Its wave is
+100 m from one front to the next whatever the Spacing (with Steady and Follows Speed it is ten arrows, 50 m at a
+Spacing of 5 m), so more of the line pulses near the beat. The beat comes from the game's own record of the song that
+can be heard, so it is there for the radio's songs, not for talk or adverts, and maybe not for a mission's music. With
+no music playing the arrows pulse as with Follows Speed: for the first eight seconds without a beat still in the long
+wave, then in Follows Speed's own, until there is a beat again.
 
 The **State** line at the bottom of the menu says what the arrows are doing.
 
@@ -156,7 +177,7 @@ checkpoint, each in its own colour; a waypoint set during a mission taking over 
 at a race's finish; and a mission's arrows switched off and on (0.8.0's In Missions switch, now Show Arrows on the
 Missions tab).
 
-Driven briefly with no fault, but not yet judged: the Pulse row's Matches Your Speed (new in 0.7.6).
+Driven briefly with no fault, but not yet judged: the Pulse row's Follows Speed (new in 0.7.6).
 
 Not yet tried: switching a race's arrows off during a race (Show Arrows on the Races tab).
 
@@ -179,6 +200,42 @@ checks each part of that memory once and keeps the answer. Those questions are t
 frame rate a user on Windows reported. The change was driven with no fault, but not yet on Windows, so whether it
 ends that loss is not known. The log now says how often the plugin asked and how long that took.
 
+New in 0.9.2 and driven for an hour and a half with no fault: the arrows ease into a slide and out of it, instead of
+starting at full speed and stopping dead; the arrows in front of the car follow Lead Me Back's line every frame,
+instead of in small hops; and after a stretch in which the game did not run the plugin at all (a pause can be one),
+the arrows are no longer given up and laid again. The log now names the build, says why arrows were given up, and says
+how far a chevron set down on the road found later moved, and how far from the car it lay.
+
+Also new in 0.9.2, driven in the game and working: every arrow and dimmer arrow fades in when it is laid, instead of
+appearing at once; the Pulse row's new choice, Follows Music, sends the wave out on the beat of the radio's songs,
+100 m from one front to the next; a row of the menu can be synced with Enter or A, so that it keeps one value for all
+three kinds of route, and shows the link sign; and a first install starts with every row but Show Arrows and Colour
+synced, and with Pulse on Follows Music.
+
+Driven with no fault, but not yet judged one by one: the dimmer arrows lie as far apart as the arrows where their 26
+can cover the distance they show over, and pulse in the same wave; Route Preview and Fade When Stopped take values, how
+near and after how long, instead of only on and off (driven at the values they start with). When the car backs up,
+arrows are laid again in front of it, and the far end of the line comes back with it; a Draw Distance set lower now
+takes the arrows beyond it off at once, instead of leaving them until you pass them. Backing round a hairpin, the
+arrows beyond the bend can still go once you have backed past them. At a Draw Distance and Spacing that use nearly all
+70 arrows, few dimmer arrows can be laid, as before.
+
+When the car jumps, the arrows no longer fade out and come again: its place on the route is no longer taken from a far
+part of the route at the car's height, and a route the game changes while the car is in the air is waited out. Driven
+in two races with many jumps. In the longer one, of nine minutes, the arrows still went away for a moment about once
+a minute: the game puts another route in the race's place for about a second, on the ground too, and that is not
+waited out yet. In the shorter one, driven later, they stayed throughout.
+
+Not yet tried in the game: Follows Music's wave going back to Follows Speed's own after eight seconds without music;
+and a settings file with the names of an earlier version read and written again with the present ones.
+
+Also in 0.9.2, rows and choices have clearer names: Distance is now Draw Distance, Nearby Route Hints is Route
+Preview, Pulse's Matches Your Speed and Constant are Follows Speed and Steady, Lane Changes' Nudge Me Over, Follow
+The Route and Calm are Lead Me Back, Quick Shift and Slow Shift, and the colours Route and Race pink are Route Blue
+and Race Pink. A settings file with the old names is still read and is written again with the new ones, and Pulse
+now follows the music by default: a file that still says Matches Your Speed, the old default, is switched to Follows
+Music once.
+
 0.9.0 was driven on the official ViceHook 0.14.0, the one in the with-ViceHook download. Everything before it was
 driven on the ViceHook build that ships with Kerosene 0.12.1.
 
@@ -193,9 +250,11 @@ lie level, a little above the route's height.
 ## What it touches
 
 - It reads the game's GPS routes (your waypoint's, a mission's and a race's) from the game's memory, and asks the game
-  for your character, the vehicle you are in, where it is, the size of its model (once per vehicle), the frame time (to
-  notice a pause) and the ground's height and slope under each arrow. It also reads the game's icon slots, its table of
-  icon types and its colour table.
+  for your character, the vehicle you are in, where it is, whether it is in the air, the size of its model (once per
+  vehicle), the frame time (to notice a pause) and the ground's height and slope under each arrow. It also reads the
+  game's icon slots, its table of icon types and its colour table. Only while Pulse is Follows Music (the default), it
+  reads the beat of the music from the game's memory, and asks the game for its number of radio stations, to check
+  that what it reads is the radio's.
 - It creates, pulses, fades and removes arrows through the game's own icon functions, and moves an arrow by writing its
   position into the icon the game made for it. Those functions and the route sit at fixed addresses, which is why it
   works with one build only. Before it starts it checks the game's build number, and before it calls the game's icon
@@ -210,6 +269,8 @@ lie level, a little above the route's height.
   the bumpers are down from ViceHook: it asks ViceHook each frame while the menu is open, or, on an older ViceHook that
   cannot be asked, takes them as ViceHook passes them to its key handler. When a button reaches the menu it also asks
   ViceHook, where it can, what kind of controller that was, to name its buttons.
+- While its menu is open, it asks Windows once a second for the size of the game's window, to draw the synced rows'
+  link sign on whole pixels.
 - It reads and writes `RouteArrows.ini` and writes a log, `RouteArrows.log`, both beside `RouteArrows.asi`.
 - It looks whether a file named `Kerosene.asi` lies in that folder, for the note about F11 above. It does not open
   that file and does nothing else with Kerosene.
@@ -217,7 +278,7 @@ lie level, a little above the route's height.
 ## Build
 
 The build is a cross-build on Linux: `./build.sh` first runs the tests of the plugin's logic natively
-(`test_core.cpp`, about 20 million checks), then builds `build/RouteArrows.asi` with clang-cl and lld-link.
+(`test_core.cpp`, about 60 million checks), then builds `build/RouteArrows.asi` with clang-cl and lld-link.
 
 It needs LLVM, the ViceHook SDK (its headers and `ViceHook.def`; the copy in a checkout of
 [Kerosene](https://github.com/ACDevkit/Kerosene), under `sdk/vicehook`, is the one it is built with), and an MSVC

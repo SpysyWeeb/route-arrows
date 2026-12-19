@@ -31,7 +31,9 @@ namespace {
 
 // ---- this game build ------------------------------------------------------------------------------------------------
 constexpr uint32_t kBuild = 1794606036u;
-constexpr char kVersion[] = "0.9.1";  // the menu's and the log banner's
+constexpr char kVersion[] = "0.9.2";  // the menu's and the log banner's
+// The design this build carries out: it tells the builds of one version apart in the log (the banner's only).
+constexpr char kBuildStamp[] = "107";
 constexpr uintptr_t kGpsPtrRva = 0x7BC7E88, kGpsManagerRva = 0x7457D40;
 // Slot array pointer in the GPS manager; point count and points (x, y, z, w floats) in a slot; the byte that says how
 // the game plans the slot's route: kGpsThroughPoints, through a list of points, is a race's (its checkpoints).
@@ -45,9 +47,18 @@ constexpr uint8_t kGpsThroughPoints = 3;
 // pointer: 4, read from the running game on 2026-12-15.
 constexpr uintptr_t kGpsSlotCount = 0x38, kGpsSlotSize = 0x2FB90;
 constexpr int kGpsSlotsMost = 8;  // a count beyond this is not believed
+// The game's radio object, which keeps the beat of the music that can be heard (the radio's songs), as the game works
+// it out for the track from its audio update: its address is the 8-byte value at kRadioPtrRva (0 before the game has
+// made it). In it, for this build: the number of radio stations (int, what GET_NUM_UNLOCKED_RADIO_STATIONS returns),
+// the seconds to the next beat and the beats a minute (floats), the beat in the bar (int, 1 to 4), and a byte that is
+// 1 while those three are current (else they are stale). Read from the program and seen in the running game.
+constexpr uintptr_t kRadioPtrRva = 0xAB5CDF8;
+constexpr uintptr_t kRadioStations = 0x964, kRadioToNext = 0x968, kRadioBpm = 0x96C, kRadioInBar = 0x970,
+                    kRadioCurrent = 0x974;
+constexpr int kRadioStationsMost = 64;  // a count of stations beyond this is not believed
 
 // One table, so the ids the guard checks with nativeExists are exactly the ids called.
-enum Nat { N_PLAYER_PED, N_IN_VEHICLE, N_VEHICLE_USING, N_COORDS, N_FRAME_TIME, N_GROUND, N_COUNT };
+enum Nat { N_PLAYER_PED, N_IN_VEHICLE, N_VEHICLE_USING, N_COORDS, N_FRAME_TIME, N_GROUND, N_IN_AIR, N_COUNT };
 struct NativeId { uint64_t id; const char* name; };
 const NativeId kNatives[N_COUNT] = {
     {0x6471F11FF69D8A77ull, "PLAYER_PED_ID"},
@@ -56,6 +67,7 @@ const NativeId kNatives[N_COUNT] = {
     {0x6C660BB25792A0F9ull, "GET_ENTITY_COORDS"},
     {0xEB31C3C7A18DFDD6ull, "GET_FRAME_TIME"},
     {0x9CE61954D5D63565ull, "GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD"},
+    {0xB68DFF497791C813ull, "IS_ENTITY_IN_AIR"},
 };
 uint64_t nid(Nat n) { return kNatives[n].id; }
 
@@ -66,6 +78,9 @@ const NativeId kSizeNatives[S_COUNT] = {
     {0x6DEF2C9A2589560Cull, "GET_ENTITY_MODEL"},
     {0x2FAB58182347222Aull, "GET_MODEL_DIMENSIONS"},
 };
+// The number of radio stations, for readBeat's check of the radio object. Out of the guard's table too: without it
+// there is no beat, and the wave runs as Follows Speed.
+const NativeId kStationsNative = {0xAF1FE2180E9DF134ull, "GET_NUM_UNLOCKED_RADIO_STATIONS"};
 
 // ---- state ------------------------------------------------------------------------------------------------------------
 HMODULE g_module = nullptr;
@@ -84,20 +99,21 @@ double g_guardAt = 0;  // when the guards passed
 
 // The Lane Changes and Pulse rows' choices, the kinds of route and one kind's values (Settings) are in solo_core.h,
 // where the menu's rows and tabs are built from them too.
-using solo::LaneChoice, solo::kLaneNudge, solo::kLaneRoute, solo::kLaneCalm, solo::kLaneChoices, solo::kLaneLabels;
-using solo::PulseChoice, solo::kPulseOff, solo::kPulseMatch, solo::kPulseConstant, solo::kPulseChoices;
-using solo::kPulseLabels;
+using solo::LaneChoice, solo::kLaneLead, solo::kLaneQuick, solo::kLaneSlow, solo::kLaneChoices, solo::kLaneLabels;
+using solo::PulseChoice, solo::kPulseOff, solo::kPulseSteady, solo::kPulseSpeed, solo::kPulseMusic;
+using solo::kPulseChoices, solo::kPulseLabels;
 using solo::kRouteWaypoint, solo::kRouteMission, solo::kRouteRace, solo::kRouteKinds;
 using solo::Settings;
 // Each kind of route's values, by RouteKind, written only through the rows' setters.
 Settings g_sets[kRouteKinds];
 // The kind of the route the arrows follow (readArrowRoute): its values are the ones in effect, which everything the
 // arrows do reads. It is the waypoint's at each start of the arrows and changes only at a tick that follows a route,
-// so a moment without one keeps the values. The minimap shows the waypoint's route in Route's colour, and a mission's
-// and a race's in Race pink's: the Colour row's defaults.
+// so a moment without one keeps the values. The minimap shows the waypoint's route in Route Blue's colour, and a
+// mission's and a race's in Race Pink's: the Colour row's defaults.
 int g_routeKind = kRouteWaypoint;
 const Settings& inEffect() { return g_sets[g_routeKind]; }
-// How far ahead the arrows reach now: the Distance row's, or as far as the game's chevrons go at the Spacing row's.
+// How far ahead the arrows reach now: the Draw Distance row's, or as far as the game's chevrons go at the Spacing
+// row's.
 int reachNow() { return probe::arrowReach(inEffect().reach, inEffect().spacing); }
 bool g_colourDirty = false;             // the colour in effect changed while the arrows are on: for the tick
 bool g_layAgain = false;                // the spacing or size in effect changed while the arrows are on: for the tick
@@ -115,8 +131,8 @@ probe::RouteLine g_lineKept;       // the route as read with what probe::keepBeh
 probe::RouteLine g_lineKeptWas;    // ...and the last tick's, which the tick's is made from
 probe::RouteLine g_lineEased;      // g_lineKept with its lane steps eased (probe::easeSteps)
 probe::RouteLine g_lineAhead;      // the line the arrows lie on: g_lineEased smoothed (probe::lineAhead)
-probe::RouteLine g_nudgeLine;      // ...or, with Nudge Me Over and a nudge, that bent towards the car (probe::nudgeLine)
-probe::NudgeWatch g_nudge;         // Nudge Me Over's watch (probe::nudgeStep)
+probe::RouteLine g_nudgeLine;      // ...or, with Lead Me Back and a nudge, that bent towards the car (probe::nudgeLine)
+probe::NudgeWatch g_nudge;         // Lead Me Back's watch (probe::nudgeStep)
 bool g_nudged = false;             // there was a nudge in the last tick
 bool g_nudgeSaid = false;          // a nudge was logged as begun, and has not ended
 double g_nudgeSince = 0;           // ...when,
@@ -138,6 +154,7 @@ probe::RouteLine g_wholeLine;      // ...as a line, for smoothing the stretch
 double g_nearLookAt = 0;           // when the next look along the whole route is due
 double g_nearAhead = 0;            // how far further along the route than the car the stretch's nearest point lay then
 int g_nearOut = 0;                 // hints on the road after the last tick, those fading out included
+int g_nearWithin = probe::kNearWithinDefault;  // how near the hints were last stepped with, metres (above 0)
 double g_nearSeenAt = 0, g_nearGoneAt = 0;  // when hints were last said to have appeared, and to have gone
 constexpr double kNearSayEvery = 5.0;       // seconds: each of those two lines is logged at most this often
 double g_groundAgainAt = 0;        // when the next turn of probing again under chevrons laid with no ground found is due
@@ -153,6 +170,9 @@ bool g_arrowsWaiting = false, g_arrowsShort = false;
 probe::V3 g_routeEnd{};            // the route's last point as the last tick that read the route found it,
 bool g_routeEndKnown = false;      // ...unless there was no route then, or that point made no sense
 probe::Idle g_idle;                // the watch for standing still, over what the arrows follow
+probe::Air g_air;                  // the watch for the car in the air (probe::airStep)
+double g_stepAt = -1;              // when the step last ran through or was paused (probe::gapBefore; -1: not yet),
+bool g_gapSaid = false;            // ...and whether a gap before a step was logged since the start
 const char* const kOnFoot = "on foot";  // why the arrows are not wanted, as the log and the State row say it
 const char* const kStopped = "stopped";
 const char* g_notWanted = nullptr;  // why the arrows are not wanted after the last tick (kOnFoot, kStopped), or null
@@ -160,7 +180,22 @@ int g_arrowsOff = 0;  // arrows further than kSlideFrom from their place after t
 int g_reachSaid = 0;  // the reach the log last gave: a change of it is logged once
 int g_pulseSaid = 0;  // the Pulse row's choice as the log last gave it: a change of it is logged once
 probe::Wave g_wave;                // the wave's clock since they were switched on
-int g_arrowSerial = 0;             // arrows laid since then: serial % kPulseWave is an arrow's place in the wave
+// In time with the music (probe::waveToBeat): the place in the wave that an arrow at the car's front would have, as
+// last found; and the beat the log last gave, its tempo in tenths of a beat a minute (0: none; -1: nothing said yet)
+// and its beats a wave, and when. Reset with the wave.
+double g_waveLead = 0;
+int g_beatTenths = -1, g_beatBeats = 0;
+double g_beatSaidAt = 0;
+// When Follows Music last had a beat (probe::beatHeld), and the arrows from one wave front to the next now
+// (probe::waveArrows). Reset with the wave.
+probe::BeatHold g_beatHold;
+int g_waveArrows = probe::kPulseWave;
+constexpr double kBeatSayEvery = 2.0;  // seconds: a line about the beat at most this often
+// The radio object readBeat last checked (0: none yet), and whether it passed; whether the game has the stations
+// native (0: not asked yet, 1: it has, -1: it has not).
+uint64_t g_radioAt = 0;
+bool g_radioOk = false;
+int g_stationsNative = 0;
 // The preset the chevron kind holds for this run of the arrows (colours, no kick): an index into probe::kIconPresets, or
 // -1 while it holds the game's own (the race's pink, with the kick).
 int g_kindHolds = -1;
@@ -193,8 +228,8 @@ struct ArrowEvidence {
     probe::Ground aimGround;
 };
 ArrowEvidence g_evidence{};
-// The arrows' own work, per summary line and since they started. points, noGround, noSlope, beside, the borrowed
-// heights', stacked and steps are kept per summary line only.
+// The arrows' own work, per summary line and since they started. points, noGround, noSlope, beside, refilled, trimmed,
+// the borrowed heights', stacked, airborne, steps, moves and the big set-downs' are kept per summary line only.
 struct ArrowCount {
     double since, worst, sum;  // seconds
     int ticks, placed, hidden, points;  // points: the most route points read in one tick
@@ -202,15 +237,23 @@ struct ArrowCount {
     int noGround;                       // arrows placed where the ground probe found no road
     int beside;                         // arrows laid beside the route, in line with the last one, which waited off its
                                         // place
+    int refilled, trimmed;              // arrows laid before the first one, and given up at the far end (ArrowTick)
     int noSlope;                        // ground probes that found the road, but no normal of it to believe
     int setDown;                        // chevrons, arrows' and hints', laid so and set down on the road found later,
     int borrowedDown;                   // ...those of them that lay on a borrowed ground,
     double borrowedOff, borrowedOffMost;  // ...and the sum and the most of how far its height was from the road's
     int aimed;                          // slides aimed, arrows' and hints': the ground probed where each ends
-    int nudges;                         // nudges logged as begun (Nudge Me Over)
+    int nudges;                         // nudges logged as begun (Lead Me Back)
     int hintsPlaced, hintsHidden;
     int stacked;                        // ticks the route passed over or under the car
+    int airborne;                       // ticks the car was in the air (probe::airStep)
     int steps;                          // the most lane steps eased in the line ahead in one tick
+    int moves;                          // chevron moves written, arrows' and hints' (ChevronProps::move)
+    int tails[4];                       // arrows of far tails given up, by why the first of each was far (probe::Far,
+                                        // Distance to End)
+    int landed, unmoved;                // arrows given up alone, by why (probe::GivenUp)
+    int bigDown, bigDownNear;           // chevrons set down by more than kSetDownBig (groundAgain), and those of them
+                                        // within kSetDownNear of the car
 };
 ArrowCount g_arrowWindow{}, g_arrowTotal{};
 
@@ -323,6 +366,7 @@ Entity mover(const Entity& ped) {
     }
     return ped;
 }
+bool inAir(const Entity& e) { return vh::invoke<BOOL>(nid(N_IN_AIR), e) != FALSE; }
 
 // As Kerosene's groundZ, but from the given height: the native finds the ground below the point it is handed, and the
 // ground's normal there (n: as the game gave it, read as three floats side by side). The normal's buffer has room for
@@ -335,6 +379,71 @@ bool groundAt(float x, float y, float fromZ, float* z, probe::V3* n) {
     *z = found[0];
     *n = {normal[0], normal[1], normal[2]};
     return std::isfinite(*z);
+}
+
+// ---- the music's beat -----------------------------------------------------------------------------------------------
+// The beat of the music that can be heard, from the game's radio object: true with a beat that is sound
+// (probe::beatSound). Called only while the Pulse row in effect is Follows Music, so with any other choice nothing
+// of the object is read and the stations native is not called. The object is trusted only once its count of stations
+// is what GET_NUM_UNLOCKED_RADIO_STATIONS returns, and 1 to kRadioStationsMost: checked once for each new address, a
+// failed check logged once and not tried again for that address. The native is asked for when first needed; a game
+// without it gives no beat (logged once). The beat itself is one read of the 16 bytes from kRadioToNext. The game
+// writes them from its audio update, so a read can catch them between two writes.
+bool readBeat(probe::Beat* out) {
+    uint64_t at = 0;
+    if (!readVal(g_base + kRadioPtrRva, &at) || !at) return false;
+    if (at != g_radioAt) {
+        g_radioAt = at;
+        g_radioOk = false;
+        if (g_stationsNative == 0) {
+            g_stationsNative = nativeExists(kStationsNative.id) ? 1 : -1;
+            if (g_stationsNative < 0)
+                plog("route arrows: the music's beat cannot be read: the game has no %s; the wave runs as "
+                     "Follows Speed",
+                     kStationsNative.name);
+        }
+        if (g_stationsNative < 0) return false;
+        int32_t held = 0;
+        const bool read = readVal(at + kRadioStations, &held);
+        const int stations = vh::invoke<int>(kStationsNative.id);
+        g_radioOk = read && held == stations && held >= 1 && held <= kRadioStationsMost;
+        if (!read)
+            plog("route arrows: the music's beat cannot be read: the radio object's count of stations cannot be read "
+                 "(the game has %d); the wave runs as Follows Speed",
+                 stations);
+        else if (!g_radioOk)
+            plog("route arrows: the music's beat cannot be read: the radio object holds %d station(s), the game has "
+                 "%d; the wave runs as Follows Speed",
+                 int(held), stations);
+    }
+    if (!g_radioOk) return false;
+    unsigned char raw[16];
+    static_assert(kRadioCurrent - kRadioToNext < sizeof raw, "the beat lies within the one read");
+    if (!readMem(at + kRadioToNext, raw, sizeof raw)) return false;
+    float toNext = 0, bpm = 0;
+    int32_t inBar = 0;
+    std::memcpy(&toNext, raw, sizeof toNext);
+    std::memcpy(&bpm, raw + (kRadioBpm - kRadioToNext), sizeof bpm);
+    std::memcpy(&inBar, raw + (kRadioInBar - kRadioToNext), sizeof inBar);
+    out->valid = raw[kRadioCurrent - kRadioToNext] == 1;
+    out->toNext = toNext;
+    out->bpm = bpm;
+    out->inBar = inBar;
+    return probe::beatSound(*out);
+}
+
+// The log's line about the music's beat while the Pulse row in effect is Follows Music: when the beat comes, goes,
+// or its tempo (to a tenth) or beats a wave change, at most one every kBeatSayEvery; a change within that is said once
+// it is over, as it then is. beat: null with none.
+void logBeat(const probe::Beat* beat, double now) {
+    const int tenths = beat ? int(std::lround(beat->bpm * 10.0)) : 0;
+    const int beats = beat ? probe::beatsAWave(beat->bpm) : 0;
+    if ((tenths == g_beatTenths && beats == g_beatBeats) || now - g_beatSaidAt < kBeatSayEvery) return;
+    g_beatTenths = tenths;
+    g_beatBeats = beats;
+    g_beatSaidAt = now;
+    if (beat) plog("route arrows: the music's beat: %.1f a minute, a wave every %d beat(s)", tenths / 10.0, beats);
+    else plog("route arrows: the music's beat: none (the wave runs as Follows Speed)");
 }
 
 // ---- guards -------------------------------------------------------------------------------------------------------------
@@ -430,9 +539,11 @@ static_assert(probe::kAheadPoints == 678 && kNearSmoothPoints == 1766 && kSmooth
 // and carried along by a slide), the ground found where its slide was last aimed, likewise, and whether that aim found
 // the road, whether the probe found no road under it (groundAgain probes again under it), whether the ground it lies on
 // is not one a probe found but the lift or one borrowed from its neighbours (probe::groundBorrowed; groundAgain borrows
-// again for it), its place in the wave (probe::pulseCount's i) and how many of its pulse times have passed (counted
-// with the Pulse row off too, when nothing is sent). One record for every slot the game can spare: during a cross-fade
-// the old arrows and the new are out together, and the game's table, not this array, is the limit.
+// again for it), its place in the wave (0 to probe::kPhaseRing - 1, as probe::wavePulses takes it; probe::kNoPhase
+// until runPhases gives it one) and how many of its pulse times have passed in the wave as it is now (counted with the
+// Pulse row off too, when nothing is sent; taken anew when the wave's length changes). One record for every slot the
+// game can spare: during a cross-fade the old arrows and the new are out together, and the game's table, not this
+// array, is the limit.
 struct Chevron {
     int slot;
     float at[3];
@@ -590,7 +701,7 @@ bool moveChevron(Chevron& c, probe::V3 p, probe::V3 dir, probe::Ground ground) {
 // is touched.
 struct ChevronProps {
     double now;  // the tick's clock, for the evidence
-    bool hints;  // for the hints' run: their chevrons take no place in the wave, give no slide evidence and count apart
+    bool hints;  // for the hints' run: their chevrons give no slide evidence and count apart
 
     void hide(int i) {
         Chevron& c = g_chevrons[i];
@@ -620,7 +731,8 @@ struct ChevronProps {
         }
         for (ArrowCount* n : {&g_arrowWindow, &g_arrowTotal}) ++n->aimed;
         // The evidence follows an arrow's first slide from further than kSlideFrom (one the route moved, not one held
-        // closely, which follows its place by centimetres) aimed onto ground found until it arrives (move), or goes.
+        // closely, which follows its place every tick, a little behind it) aimed onto ground found until it arrives
+        // (move), or goes.
         if (hints || g_evidence.arrived || (g_evidence.aimRecord >= 0 && g_evidence.aimRecord != i)) return true;
         if (!c.aimKnown) {
             g_evidence.aimRecord = -1;
@@ -636,7 +748,8 @@ struct ChevronProps {
     }
 
     // To its new place and direction on the route, share of the way that was left closed in this step (1 in the step
-    // that arrives): its ground goes from what it lay on towards what its aim found by the same share, so that it
+    // that arrives): its ground goes from what it lay on towards what its aim found (for an arrow held closely, an aim
+    // up to probe::kAimAgain of its place's way old) by the same share, so that it
     // arrives lying on the road there (a ground found, not borrowed), as the place it moves to carries the route's
     // height; with no ground found there, it carries what it has. The record takes the new ground, as it takes the new
     // place, only when the slot was written; false when it was not (moveChevron), and the arrow is given up. The arrows
@@ -647,6 +760,7 @@ struct ChevronProps {
         const probe::Ground lies = c.aimKnown ? probe::groundToward(c.lies, c.aimed, share) : c.lies;
         const float from[3] = {c.at[0], c.at[1], c.at[2]};
         if (!moveChevron(c, p.pos, p.dir, overRoute(lies, p.pos.z))) return false;
+        ++g_arrowWindow.moves;
         c.lies = lies;
         if (c.aimKnown && share == 1.0) {  // arrived, lying on the road
             c.noGround = c.borrowed = false;
@@ -691,8 +805,9 @@ struct ChevronProps {
     // the arrows, so that a real re-route has the old line and the new out together as it did before there were hints.
     // A hint refused for that is not a place that went unfilled. Then the ground under it (probeGround), or where the
     // probe found no road one borrowed from the arrows of the run it joins (probe::groundBorrowed), and a chevron lying
-    // there (probe::chevronPose), made as the game makes a row's: created, shown, sized. An arrow's first pulse is its
-    // place's next one in the wave, not one at once; a hint has none.
+    // there (probe::chevronPose), made as the game makes a row's: created, shown, sized. Its place in the wave is not
+    // known until the step has laid it among the others of its run (runPhases), which gives it one, and its first pulse
+    // at that place's next time, not one at once.
     bool place(const probe::LinePoint& at, int* out) {
         Chevron* c = std::find_if(std::begin(g_chevrons), std::end(g_chevrons), [](const Chevron& r) { return r.slot < 0; });
         unsigned inUse = 0;
@@ -716,9 +831,7 @@ struct ChevronProps {
         if (slot < 0 || slot >= kIconSlots) return unfilled("the game made none", inUse);
         iconState(slot, kIconShown);
         iconNumber(slot, set.size);
-        const int phase = hints ? 0 : g_arrowSerial++ % probe::kPulseWave;
-        *c = Chevron{slot, {pose.at.x, pose.at.y, pose.at.z}, lies, {}, false, !found, !found, phase,
-                     hints ? 0 : probe::pulseCount(g_wave.clock, phase)};
+        *c = Chevron{slot, {pose.at.x, pose.at.y, pose.at.z}, lies, {}, false, !found, !found, probe::kNoPhase, 0};
         *out = int(c - std::begin(g_chevrons));
         for (ArrowCount* n : {&g_arrowWindow, &g_arrowTotal}) ++(hints ? n->hintsPlaced : n->placed);
         if (c->noGround && !hints) ++g_arrowWindow.noGround;
@@ -756,10 +869,12 @@ void endArrows(const char* why) {
     ChevronProps props{nowSec(), false}, hintProps{nowSec(), true};
     const int out = probe::recycleArrows(g_run, props) + probe::recycleArrows(g_near, hintProps);
     const ArrowCount& t = g_arrowTotal;
-    plog("route arrows: off (%s) after %.0f s: %d placed, %d hidden, %d slide(s), %d aimed, %d given up, %d set down, "
+    plog("route arrows: off (%s) after %.0f s: %d placed, %d hidden, %d slide(s), %d aimed, %d given up (far "
+         "%d/%d/%d/%d by distance/turn/level/end, alone %d/%d landed/unmoved), %d set down, "
          "nudged %d time(s); hints %d placed, %d hidden; tick worst %.3f ms, mean %.4f ms; %d page query(ies), %.3f ms "
          "in all; %d chevron(s) %s",
-         why, nowSec() - t.since, t.placed, t.hidden, t.slides, t.aimed, t.gaveUp, t.setDown, t.nudges, t.hintsPlaced, t.hintsHidden,
+         why, nowSec() - t.since, t.placed, t.hidden, t.slides, t.aimed, t.gaveUp, t.tails[0], t.tails[1], t.tails[2],
+         t.tails[3], t.landed, t.unmoved, t.setDown, t.nudges, t.hintsPlaced, t.hintsHidden,
          t.worst * 1000.0, t.ticks ? t.sum / t.ticks * 1000.0 : 0.0, g_asksTotal.n, g_asksTotal.sum * 1000.0, out,
          g_iconBroken ? "left out until the game restarts" : "taken away");
 }
@@ -784,7 +899,7 @@ void arrowsUnloaded() {
     plog("route arrows: unloaded with %d chevron(s) out: %d hidden, the chevron kind %s", out, hidden, back ? "put back" : "not put back");
 }
 
-// Nudge Me Over's watch started anew: it knows nothing of the car yet, and there is no nudge. It logs nothing: a nudge
+// Lead Me Back's watch started anew: it knows nothing of the car yet, and there is no nudge. It logs nothing: a nudge
 // that was logged as begun and is cut off this way ends without a line, and the next one logs its beginning again.
 void newNudgeWatch() {
     g_nudge = probe::NudgeWatch{};
@@ -797,15 +912,17 @@ void logKindAtStart(int kind) {
     const Settings& s = g_sets[kind];
     const char* const route = solo::kKindNames[kind].route;
     if (!s.arrows) return plog("route arrows: on: on a %s route, none (its Show Arrows is off)", route);
+    char hints[32] = "hints off", stopped[48] = "not faded when stopped";
+    if (s.hintsWithin > 0) snprintf(hints, sizeof hints, "hints within %d m", s.hintsWithin);
+    if (s.stoppedAfter > 0) snprintf(stopped, sizeof stopped, "faded when stopped for %d s", s.stoppedAfter);
     plog("route arrows: on: on a %s route, the game's chevrons (kind %08X, size %.1f, tilt %d, pulse: %s) every %d m "
          "along the GPS route smoothed over %.0f m either way, from %.0f to %d m ahead, each fading out over the "
-         "%.0f m before the car's front reaches it, in %s with %s kick; lane changes: %s; hints %s; %s, %s",
+         "%.0f m before the car's front reaches it, in %s with %s kick; lane changes: %s; %s; %s, %s",
          route, unsigned(kIconChevronB), s.size, s.tilt, kPulseLabels[s.pulse], s.spacing,
          probe::kSmoothHalf * probe::kSmoothStep, probe::kArrowFirst, probe::arrowReach(s.reach, s.spacing),
          probe::kArrowFade, g_kindHolds >= 0 ? probe::kIconPresets[s.colour].label : "the race's pink",
-         g_kindHolds >= 0 ? "no" : "the", kLaneLabels[s.lane], s.hints ? "on" : "off",
-         s.vehicleOnly ? "only in a vehicle" : "on foot too",
-         s.fadeStopped ? "faded when stopped" : "not faded when stopped");
+         g_kindHolds >= 0 ? "no" : "the", kLaneLabels[s.lane], hints,
+         s.vehicleOnly ? "only in a vehicle" : "on foot too", stopped);
 }
 
 // Route arrows on; the tick lays them. Nothing calls into the game's icon code before its signatures have been checked:
@@ -852,12 +969,22 @@ const char* startArrows() {
     g_routeAt = 0;
     g_slotSaid = 0;
     g_idle = probe::Idle{};  // the start, as a new route, starts the watch for standing still anew
+    g_air = probe::Air{};
+    g_stepAt = -1;
+    g_gapSaid = false;
     newNudgeWatch();
     g_notWanted = nullptr;
     g_arrowsOff = g_nearOut = 0;
+    g_nearWithin = probe::kNearWithinDefault;
     g_reachSaid = inEffect().reach;
     g_pulseSaid = inEffect().pulse;
     g_wave = probe::Wave{};
+    g_waveLead = 0;
+    g_beatHold = probe::BeatHold{};
+    g_waveArrows = probe::kPulseWave;
+    g_beatTenths = -1;
+    g_beatBeats = 0;
+    g_beatSaidAt = -kBeatSayEvery;
     g_arrowWindow = g_arrowTotal = ArrowCount{};
     g_arrowWindow.since = g_arrowTotal.since = nowSec();
     g_asksWindow = PageAsks{};
@@ -866,7 +993,6 @@ const char* startArrows() {
     g_nearSeenAt = g_nearGoneAt = -kNearSayEvery;
     g_stepAhead = -1;
     g_stepSaid = -kStepSay;
-    g_arrowSerial = 0;
     g_evidence = ArrowEvidence{};
     g_evidence.aimRecord = -1;
     for (int k = 0; k < kRouteKinds; ++k) logKindAtStart(k);
@@ -1052,7 +1178,11 @@ void logSeat(const Chevron& c, const Seat& s) {
 // every chevron of either run on a borrowed ground that does not slide borrows anew from the arrows of its run as they
 // are now, so that within a turn its neighbours follow an arrow set down, and is laid on that where it differs from
 // what it lies on by more than probe::kBorrowAgain; the record takes it only when that wrote. Nothing is written
-// without writable slots (checkIconSlots).
+// without writable slots (checkIconSlots). A set-down whose height changes by more than kSetDownBig is big: it is
+// counted, apart for those within kSetDownNear of the car (where a jump shows most), and logged, kSetDownSayMost lines
+// a summary window at most.
+constexpr float kSetDownBig = 0.3f, kSetDownNear = 60.f;  // metres
+constexpr int kSetDownSayMost = 3;
 void groundAgain(double now, probe::V3 car) {
     if (!g_iconSlotsWritable || now < g_groundAgainAt) return;
     g_groundAgainAt = now + probe::kGroundAgain;
@@ -1076,12 +1206,21 @@ void groundAgain(double now, probe::V3 car) {
         const Seat s = seat(c, a);
         if (!s.laid) continue;
         for (ArrowCount* n : {&g_arrowWindow, &g_arrowTotal}) ++n->setDown;
+        ArrowCount& w = g_arrowWindow;
         if (borrowed) {
-            ArrowCount& w = g_arrowWindow;
             const double off = std::fabs(double(height) - c.lies.z);
             ++w.borrowedDown;
             w.borrowedOff += off;
             w.borrowedOffMost = std::max(w.borrowedOffMost, off);
+        }
+        // How much the set-down moved it up (negative: down), and how far from the car.
+        const double by = double(c.lies.z) - height, away = probe::flatDist(a.pos, car);
+        if (std::fabs(by) > kSetDownBig) {
+            ++w.bigDown;
+            if (away <= kSetDownNear) ++w.bigDownNear;
+            if (w.bigDown <= kSetDownSayMost)
+                plog("route arrows: set down by %+.2f m, %.0f m from the car (on %s ground before)", by, away,
+                     borrowed ? "a borrowed" : "its own");
         }
         if (g_evidence.setDown) continue;
         g_evidence.setDown = true;
@@ -1099,7 +1238,7 @@ void groundAgain(double now, probe::V3 car) {
     }
 }
 
-// Nudge Me Over's news: a nudge once it is kNudgeSay or more aside, counted, and its end, with why it ended: the game's
+// Lead Me Back's news: a nudge once it is kNudgeSay or more aside, counted, and its end, with why it ended: the game's
 // route jumping, else the least of the shares probe::nudgeStep multiplies (the first of them on a tie): the route's
 // turning ahead's, the car's direction's, what its distance from the route leaves as the nudge falls away towards
 // kNudgeGone (another road), and how far aside that distance lets the line lie, as a share of kNudgeMost (the car came
@@ -1130,31 +1269,89 @@ void logNudge(const probe::Nudge& n, double now) {
          why[std::min_element(std::begin(shares), std::end(shares)) - std::begin(shares)]);
 }
 
-// While the game is paused, only the wave's clock is held: its last step's time moves on by each paused tick's interval, as the
-// chevrons' own clocks stop with the game, and a clock that ran on through a pause would have every chevron pulse in
-// the first tick after it. The nudge watch's clock is held the same way, so that the car's speed and its nudge go on
-// after the pause as they were (a watch started anew would have no nudge in the first tick after it, and the arrows
-// of the stretch would slide halfway to the route in that tick and back after it). The watch for standing still is
-// dropped, so the first step after the pause starts a new one. The car and the route it follows first, which can bring
-// another kind's values (followKind); then a new spacing or size, the player's or that kind's: the arrows and hints out
-// fade and new ones are laid at it; then a new tilt: every chevron on the route is posed anew where it lies. Then
-// whether the arrows are wanted, the line ahead (the route smoothed) and the car's front; with Nudge Me Over the nudge
-// watch on the line ahead, and while there is a nudge the nudge line, its stretch held closely; then
-// probe::stepArrows on that line with the slide rule of the Lane Changes row, which takes an arrow away as the car's
-// front reaches its near end (half the chevron's length before its middle), slides those the route moved a little, and
-// gives up those it moved further; with Nudge Me Over, when the game's route jumped or the nudge ended, a domino from
-// the car if none runs (probe::startDomino); then the hints (probe::stepNear), on the stretch the last look along the
-// whole route found, smoothed, held against the line ahead; then the wave, the turn of probing again under chevrons
-// laid with no ground found, and the evidence when its time comes. While the arrows are not wanted, every arrow and
-// hint out is given up at once, to fade out over kIdleFade, and both runs are stepped with no line and no stretch:
-// nothing is laid until they are wanted again. kAimMax slides may be aimed in a tick, the arrows' and the hints'
-// together.
+// The arrows given up in a tick, counted by why (ArrowCount), and what the line that says so adds in brackets, into why
+// (empty when there is nothing to add): when the far tail went in this tick, which arrow broke the chain, how far ahead
+// of the car, and why it was far; and how many were given up alone, by why.
+void givenUp(const probe::ArrowTick& r, char* why, size_t cap) {
+    const probe::GivenUp& g = r.given;
+    for (ArrowCount* n : {&g_arrowWindow, &g_arrowTotal}) {
+        if (g.tail > 0 && g.reason != probe::Far::None) n->tails[int(g.reason) - 1] += g.tail;
+        n->landed += g.landed;
+        n->unmoved += g.unmoved;
+    }
+    char tail[128] = "", alone[128] = "", reason[64];
+    if (g.tail > 0) {
+        if (g.reason == probe::Far::Distance)
+            snprintf(reason, sizeof reason, "which lay %.1f m from its place", g.farBy);
+        else if (g.reason == probe::Far::Turn)
+            snprintf(reason, sizeof reason, "where the route points another way");
+        else if (g.reason == probe::Far::Level)
+            snprintf(reason, sizeof reason, "whose place lies %.1f m %s it", std::fabs(r.levelBy),
+                     r.levelBy > 0 ? "above" : "below");
+        else
+            snprintf(reason, sizeof reason, "past one of the route's ends");
+        snprintf(tail, sizeof tail, "from the one %.0f m ahead on, %s", g.farAhead, reason);
+    }
+    const int counts[] = {g.landed, g.unmoved};
+    const char* const said[] = {"landed on the arrow before", "could not be moved"};
+    size_t n = 0;  // each part 40 characters at most: alone holds both
+    for (int k = 0; k < 2; ++k)
+        if (counts[k] > 0)
+            n += size_t(snprintf(alone + n, sizeof alone - n, "%s%d %s", n ? ", " : "", counts[k], said[k]));
+    if (*tail && *alone) snprintf(why, cap, " (%s; %s)", tail, alone);
+    else if (*tail || *alone) snprintf(why, cap, " (%s)", *tail ? tail : alone);
+    else *why = 0;
+}
+
+// The chevrons of a run (the arrows', or the hints') on the route laid in this tick take their places in the wave from
+// their neighbours' (probe::fillPhases), so that the wave runs along them the way the route runs there, whichever end
+// of the run they were laid at; each one's first pulse is its place's next one, not one at once.
+void runPhases(const probe::ArrowRun& run) {
+    int phases[probe::kArrowMost];
+    const int n = std::min(int(run.arrows.size()), probe::kArrowMost);
+    for (int k = 0; k < n; ++k) phases[k] = g_chevrons[run.arrows[size_t(k)].prop].phase;
+    probe::fillPhases(phases, n);
+    for (int k = 0; k < n; ++k) {
+        Chevron& c = g_chevrons[run.arrows[size_t(k)].prop];
+        if (c.phase != probe::kNoPhase) continue;
+        c.phase = phases[k];
+        c.pulses = probe::wavePulses(g_wave.clock, c.phase, g_waveArrows);
+    }
+}
+
+// While the game is paused, only the wave's clock is held: its last step's time moves on by each paused tick's
+// interval, as the chevrons' own clocks stop with the game, and a clock that ran on through a pause would have every
+// chevron pulse in the first tick after it. The time Follows Music last had a beat moves on with it, so that a pause
+// does not run out the hold on its own wave. The nudge watch's clock is held the same way, so that the car's speed and
+// its nudge go on after the pause as they were (a watch started anew would have no nudge in the first tick after it,
+// and the arrows of the stretch would slide halfway to the route in that tick and back after it). The watches for
+// standing still and for the car in the air are dropped, so the first step after the pause starts new ones. A stretch
+// of more than kGapMost in which the step neither ran through nor was paused (no tick came, or there was no player or
+// no route read) is done the same way, for the whole of it at once, by the first step that gets past those
+// (probe::gapBefore). The car and the route it follows first, which can bring another kind's values (followKind); then
+// a new spacing or size, the player's or that kind's: the arrows and hints out fade and new ones are laid at it; then a
+// new tilt: every chevron on the route is posed anew where it lies. Then the car's front and the wave's clock (in time
+// with the music with Follows Music and a beat); whether the arrows are wanted, the line ahead (the route
+// smoothed); with Lead Me Back the nudge watch on the line ahead, and while there is a nudge the nudge line, its
+// stretch held closely; then probe::stepArrows on that line with the slide rule of the Lane Changes row, which takes an
+// arrow away as the car's front reaches its near end (half the chevron's length before its middle), slides those the
+// route moved a little, and gives up those it moved further, unless the car is in the air (probe::airStep: then a route
+// that is elsewhere or gone is waited out); with Lead Me Back, when the game's route jumped or the nudge ended, a
+// domino from the car if none runs (probe::startDomino); then the hints (probe::stepNear), on the stretch the last look
+// along the whole route found, smoothed, held against the line ahead; then the wave, the turn of probing again under
+// chevrons laid with no ground found, and the evidence when its time comes. While the arrows are not wanted, every
+// arrow and hint out is given up at once, to fade out over kIdleFade, and both runs are stepped with no line and no
+// stretch: nothing is laid until they are wanted again. kAimMax slides may be aimed in a tick, the arrows' and the
+// hints' together.
 void arrowsStep(double now) {
     g_aimsLeft = probe::kAimMax;
     if (!(frameTime() > 0.f)) {
         if (g_wave.when >= 0) g_wave.when += g_tickInterval;
+        if (g_beatHold.last >= 0) g_beatHold.last += g_tickInterval;
         if (g_nudge.when >= 0) g_nudge.when += g_tickInterval;
         g_idle = probe::Idle{};
+        g_air = probe::Air{};
+        g_stepAt = now;
         return;
     }
     ChevronProps props{now, false}, hintProps{now, true};
@@ -1165,6 +1362,20 @@ void arrowsStep(double now) {
     const Vector3 at = coords(car);
     const probe::V3 here{at.x, at.y, at.z};
     if (!readArrowRoute(&newEnd, now, here)) return;
+    // A gap since the step last ran through or was paused: done for all of it at once, as a pause is tick by tick.
+    const double gap = probe::gapBefore(g_stepAt, now);
+    g_stepAt = now;
+    if (gap > 0) {
+        if (g_wave.when >= 0) g_wave.when += gap;
+        if (g_beatHold.last >= 0) g_beatHold.last += gap;
+        if (g_nudge.when >= 0) g_nudge.when += gap;
+        g_idle = probe::Idle{};
+        g_air = probe::Air{};
+        if (!g_gapSaid)
+            plog("route arrows: no step for %.1f s: the clocks move on by that, and standing still is counted anew",
+                 gap);
+        g_gapSaid = true;
+    }
     if (g_layAgain) {
         g_layAgain = false;
         const int n = int(g_run.arrows.size()), h = int(g_near.arrows.size());
@@ -1187,22 +1398,57 @@ void arrowsStep(double now) {
     }
     const Settings& set = inEffect();  // read after the route: a route of another kind brings its values in this tick
     logRouteSlots(now, here);
-    probe::waveStep(g_wave, set.pulse == kPulseMatch, here, now, set.spacing);
     if (set.pulse != g_pulseSaid) {
         g_pulseSaid = set.pulse;
         plog("route arrows: pulse: %s", kPulseLabels[g_pulseSaid]);
     }
+    const double nose = probe::goneAt(carNose(car), set.size);
+    // The wave's clock. The arrows from one wave front to the next: with Follows Music, while its beat holds
+    // (probe::beatHeld: a sound beat less than probe::kBeatHold ago), its own wave's at the spacing, else the race's;
+    // the clock goes a step (probe::pulseStep) from one arrow to the next. With Follows Music and a beat (readBeat,
+    // asked only then), in time with it (probe::waveToBeat), lead from the first arrow on the route whose chevron has a
+    // place in the wave: its place less the spacings it lies ahead of the car's front. The places are given after the
+    // step's placing (runPhases), so that is last tick's first arrow; one laid before it takes the place before it,
+    // which changes nothing here. With no such arrow, the last lead. Else probe::waveStep: matching the car's speed for
+    // Follows Speed, and for Follows Music while there is no beat. When the arrows a wave change, every chevron out
+    // with a place has its count taken anew from the clock as just stepped, so that none is owed a pulse by the change
+    // and each pulses at its place's next time in the new wave.
+    probe::Beat beat;
+    const bool music = set.pulse == kPulseMusic;
+    const bool onBeat = music && readBeat(&beat);
+    if (music) logBeat(onBeat ? &beat : nullptr, now);
+    const int arrows = probe::waveArrows(probe::beatHeld(g_beatHold, music, onBeat, now), set.spacing);
+    const double step = probe::pulseStep(arrows);
+    if (onBeat) {
+        for (const probe::PlacedArrow& a : g_run.arrows) {
+            const int phase = g_chevrons[a.prop].phase;
+            if (phase == probe::kNoPhase) continue;
+            g_waveLead = phase - (probe::aheadOf(a, here) - nose) / set.spacing;
+            break;
+        }
+        probe::waveToBeat(g_wave, beat, g_waveLead, here, now, step);
+    } else {
+        probe::waveStep(g_wave, set.pulse == kPulseSpeed || music, here, now, set.spacing, step);
+    }
+    if (arrows != g_waveArrows) {
+        g_waveArrows = arrows;
+        for (const probe::ArrowRun* run : {&g_run, &g_near})
+            for (const std::vector<probe::PlacedArrow>* list : {&run->arrows, &run->leaving})
+                for (const probe::PlacedArrow& a : *list) {
+                    Chevron& c = g_chevrons[a.prop];
+                    if (c.phase != probe::kNoPhase) c.pulses = probe::wavePulses(g_wave.clock, c.phase, arrows);
+                }
+        plog("route arrows: the wave: a front every %d arrows (%d m)", arrows, arrows * set.spacing);
+    }
     // A new route (one appears where there was none, or its destination moves) or a row that changed starts the watch
-    // anew, as a pause does, so that the arrows show for kIdleAfter even while the car stands.
+    // anew, as a pause does, so that the arrows show for the Fade When Stopped row's time even while the car stands.
     const char* const anew = newEnd || (g_arrowsWaiting && g_line.pts.size() >= 2) ? "a new route"
                              : g_rowsTouched                                     ? "a setting changed"
                                                                                  : nullptr;
     g_rowsTouched = false;
     if (anew) g_idle = probe::Idle{};
-    const bool stopped = probe::idleStep(g_idle, here, now);
-    const char* const notWanted = set.vehicleOnly && car == ped ? kOnFoot
-                                  : set.fadeStopped && stopped  ? kStopped
-                                                                : nullptr;
+    const bool stopped = probe::idleStep(g_idle, here, now, set.stoppedAfter);
+    const char* const notWanted = set.vehicleOnly && car == ped ? kOnFoot : stopped ? kStopped : nullptr;
     if (notWanted) {
         const int n = int(g_run.arrows.size()), h = int(g_near.arrows.size());
         probe::giveUpAll(g_run, now, probe::kIdleFade);
@@ -1214,18 +1460,18 @@ void arrowsStep(double now) {
         plog("route arrows: wanted again (%s)", anew ? anew : g_notWanted == kOnFoot ? "in a vehicle" : "moving");
     }
     g_notWanted = notWanted;
-    // The reach in effect, logged when it changes, and at a start when the spacing cuts the Distance row's short.
+    // The reach in effect, logged when it changes, and at a start when the spacing cuts the Draw Distance row's short.
     const int reachM = reachNow();
     const float spacing = float(set.spacing), reach = float(reachM);
     if (reachM != g_reachSaid) {
         g_reachSaid = reachM;
         if (g_reachSaid < set.reach)
-            plog("route arrows: the arrows reach %d m ahead: %d arrows %d m apart go no further (Distance: %d m)",
+            plog("route arrows: the arrows reach %d m ahead: %d arrows %d m apart go no further (Draw Distance: %d m)",
                  g_reachSaid, probe::kArrowMost - 3, set.spacing, set.reach);
         else plog("route arrows: the arrows reach %d m ahead", g_reachSaid);
     }
     // The line ahead: the route as read, with the part the game trimmed off it behind the car, its lane steps eased,
-    // smoothed. The arrows lie on it, or with Nudge Me Over and a nudge, on it bent towards the car over the stretch
+    // smoothed. The arrows lie on it, or with Lead Me Back and a nudge, on it bent towards the car over the stretch
     // nearest it. The nearest lane step ahead is logged when it is another than the one before (none was ahead, or it
     // lies kStepAnother further ahead than that one did), no sooner than kStepSay after the last: until then it waits.
     std::swap(g_lineKept, g_lineKeptWas);
@@ -1253,7 +1499,7 @@ void arrowsStep(double now) {
     probe::Nudge nudge{};
     double tight = 0;  // the stretch whose arrows are held closely: the nudge's
     const bool nudgedBefore = g_nudged;
-    if (set.lane != kLaneNudge || notWanted || g_line.pts.size() < 2 || g_lineAhead.pts.size() < 2) {
+    if (set.lane != kLaneLead || notWanted || g_line.pts.size() < 2 || g_lineAhead.pts.size() < 2) {
         newNudgeWatch();
     } else {
         nudge = probe::nudgeStep(g_nudge, g_lineAhead, here, now);
@@ -1265,9 +1511,18 @@ void arrowsStep(double now) {
         }
     }
     g_nudged = nudge.off != 0;
-    const probe::SlideRule& rule = set.lane == kLaneCalm ? probe::kSlideCalm : probe::kSlideDomino;
-    const double nose = probe::goneAt(carNose(car), set.size);
-    const probe::ArrowTick r = probe::stepArrows(g_run, *arrowLine, rule, tight, here, spacing, reach, nose, now, props);
+    const probe::SlideRule& rule = set.lane == kLaneSlow ? probe::kSlideCalm : probe::kSlideDomino;
+    // In the air: the vehicle the arrows follow (on foot, never).
+    const bool airborne = probe::airStep(g_air, car != ped && inAir(car), now);
+    const probe::ArrowTick r =
+        probe::stepArrows(g_run, *arrowLine, rule, tight, here, spacing, reach, nose, airborne, now, props);
+    runPhases(g_run);
+    g_arrowWindow.refilled += r.refilled;
+    g_arrowWindow.trimmed += r.trimmed;
+    g_arrowWindow.airborne += airborne;
+    if (r.rodeOut > 0)
+        plog("route arrows: the route was elsewhere for %.1f s while the car was in the air: the arrows stayed",
+             r.rodeOut);
     if (r.beside > 0) {
         g_arrowWindow.beside += r.beside;
         if (!g_evidence.beside) {
@@ -1293,10 +1548,10 @@ void arrowsStep(double now) {
     }
     // The game's route jumped: the arrows of the stretch lie a little off the route when it jumps to the car, and with
     // none further off than kSlideFrom beyond them no domino has started that would take them along. The same when the
-    // nudge has ended: the arrows of its stretch that had not followed its last steps (each under kSlideNear) lie up to
-    // kSlideFrom off the route, no longer held closely.
+    // nudge has ended: the arrows of its stretch lie where its line lay, or a little behind it by their slides' lag, up
+    // to kSlideFrom off the route, no longer held closely.
     if (nudge.jumped != 0 || (nudgedBefore && nudge.off == 0)) probe::startDomino(g_run);
-    // The route moved under the arrows: the game's route jumped sideways at the car (Nudge Me Over sees it), or arrows
+    // The route moved under the arrows: the game's route jumped sideways at the car (Lead Me Back sees it), or arrows
     // came to lie off their place while there was no nudge, in this tick or the last (the stretch's arrows lag behind a
     // nudge that changes fast, and lie off the route as one ends).
     if (nudge.jumped != 0 || (r.off > 0 && g_arrowsOff == 0 && nudge.off == 0 && !nudgedBefore)) {
@@ -1311,17 +1566,31 @@ void arrowsStep(double now) {
     if (r.gaveUp > 0) {
         g_arrowWindow.gaveUp += r.gaveUp;
         g_arrowTotal.gaveUp += r.gaveUp;
+        char why[272];
+        givenUp(r, why, sizeof why);
         if (r.noRoute) plog("route arrows: no route: %d arrow(s) fade out", r.gaveUp);
-        else plog("route arrows: the route changed: %d arrow(s) fade out, laid again on the new route", r.gaveUp);
+        else plog("route arrows: the route changed: %d arrow(s) fade out, laid again on the new route%s", r.gaveUp,
+                  why);
     }
     g_arrowsWaiting = g_line.pts.size() < 2;
     g_arrowsShort = r.starved;
-    // The hints. A look along the whole route every kNearScan finds the stretch beyond where the arrows end (from
-    // probe::nearFrom on, with the car's place along the route as read) that passes nearest the car (held against the
-    // one the look before found, which keeps its buffers), with the row on and a line ahead; else there is none, and
-    // after kRouteSettle the hints out are given up. The hints lie on that stretch smoothed as a part of the whole route,
-    // so that its ends are smoothed as the route there is. At each look every hint's slot is checked too, as the wave
-    // checks the arrows'.
+    // The hints. How near they come is the Route Preview row's, of the kind followed: the last value above 0 is
+    // kept (g_nearWithin), so that with the row Off the hints out fade under the radius they had. Another value above 0
+    // while hints are out gives them up at once, to fade out while they are laid again at their new gap (those beyond
+    // the new range go at once: their step there is 0). A look along the whole route every kNearScan finds the stretch
+    // beyond where the arrows end (from probe::nearFrom on, with the car's place along the route as read) that passes
+    // nearest the car (held against the one the look before found, which keeps its buffers), with the row not Off and a
+    // line ahead; else there is none, and after kRouteSettle the hints out are given up. The hints lie on that stretch
+    // smoothed as a part of the whole route, so that its ends are smoothed as the route there is. At each look every
+    // hint's slot is checked too, as the wave checks the arrows'.
+    if (set.hintsWithin > 0 && set.hintsWithin != g_nearWithin) {
+        g_nearWithin = set.hintsWithin;
+        const int h = int(g_near.arrows.size());
+        if (h > 0) {
+            probe::giveUpAll(g_near, now);
+            plog("route arrows: hints now within %d m: %d hint(s) fade out, laid again", g_nearWithin, h);
+        }
+    }
     int lost = 0;
     const double me = probe::project(g_line, here).along, aheadTo = probe::project(g_lineAhead, here).along + reach;
     if (now >= g_nearLookAt) {
@@ -1329,13 +1598,15 @@ void arrowsStep(double now) {
         for (const std::vector<probe::PlacedArrow>* list : {&g_near.arrows, &g_near.leaving})
             for (const probe::PlacedArrow& a : *list) lost += !iconOurs(g_chevrons[a.prop].slot, g_chevrons[a.prop].at);
         double along = 0, start = 0;
-        if (!set.hints || g_line.pts.size() < 2) {
+        if (set.hintsWithin <= 0 || g_line.pts.size() < 2) {
             probe::lineClear(g_nearLine);
             probe::lineClear(g_nearSmooth);
         } else if (readWholeRoute()) {
             std::swap(g_nearLine, g_nearWas);
             probe::lineClear(g_nearSmooth);
-            if (probe::nearStretch(g_wholeRoute, here, probe::nearFrom(me, reach), g_nearLine, &along, &g_nearWas, &start)) {
+            const float within = float(g_nearWithin);
+            if (probe::nearStretch(g_wholeRoute, here, probe::nearFrom(me, reach, within), within, g_nearLine, &along,
+                                   &g_nearWas, &start)) {
                 g_nearAhead = along - me;
                 probe::lineClear(g_wholeLine);
                 for (const probe::V3& p : g_wholeRoute) probe::lineAdd(g_wholeLine, p);
@@ -1344,7 +1615,10 @@ void arrowsStep(double now) {
             }
         }
     }
-    probe::stepNear(g_near, notWanted ? kNoLine : g_nearSmooth, line, aheadTo, here, spacing * probe::kNearSpacing, now, hintProps);
+    const float within = float(g_nearWithin);
+    probe::stepNear(g_near, notWanted ? kNoLine : g_nearSmooth, line, aheadTo, here, within,
+                    probe::nearSpacing(spacing, within), now, hintProps);
+    runPhases(g_near);
     const int nearOut = int(g_near.arrows.size() + g_near.leaving.size());
     if (nearOut > 0 && g_nearOut == 0 && now - g_nearSeenAt >= kNearSayEvery) {
         g_nearSeenAt = now;
@@ -1357,26 +1631,29 @@ void arrowsStep(double now) {
     }
     g_nearOut = nearOut;
     // The wave: a pulse is a state change and the size again, as the game does it (the change clears the size). It runs
-    // over the arrows on the route; one fading out is not pulsed, but it is checked at its pulse's time as they are.
-    // Hints never pulse. A chevron whose slot is no longer ours shows that the game cleared its icons (a new session):
-    // every arrow and hint goes, and the next ticks lay them again. With the Pulse row off, the pulses' times still come
-    // and are checked, but nothing is sent: switched on again, each arrow pulses at its next time, with none owed.
+    // over the arrows on the route and over the hints on theirs; one fading out is not pulsed, but it is checked at its
+    // pulse's time as they are. A chevron whose slot is no longer ours shows that the game cleared its icons (a new
+    // session): every arrow and hint goes, and the next ticks lay them again. With the Pulse row off, the pulses' times
+    // still come and are checked, but nothing is sent: switched on again, each arrow and hint pulses at its next time,
+    // with none owed.
     auto due = [&](const probe::PlacedArrow& a) {  // its pulse's time has come, and its slot is still ours
         Chevron& c = g_chevrons[a.prop];
-        const int pulses = probe::pulseCount(g_wave.clock, c.phase);
+        const int pulses = probe::wavePulses(g_wave.clock, c.phase, g_waveArrows);
         if (pulses <= c.pulses) return false;
         c.pulses = pulses;
         if (iconOurs(c.slot, c.at)) return true;
         ++lost;
         return false;
     };
-    for (const probe::PlacedArrow& a : g_run.arrows) {
-        if (!due(a) || set.pulse == kPulseOff) continue;
-        const int slot = g_chevrons[a.prop].slot;
-        iconState(slot, kIconPulse);
-        iconNumber(slot, set.size);
+    for (const probe::ArrowRun* run : {&g_run, &g_near}) {
+        for (const probe::PlacedArrow& a : run->arrows) {
+            if (!due(a) || set.pulse == kPulseOff) continue;
+            const int slot = g_chevrons[a.prop].slot;
+            iconState(slot, kIconPulse);
+            iconNumber(slot, set.size);
+        }
+        for (const probe::PlacedArrow& a : run->leaving) due(a);
     }
-    for (const probe::PlacedArrow& a : g_run.leaving) due(a);
     if (lost) {
         const int n = probe::recycleArrows(g_run, props) + probe::recycleArrows(g_near, hintProps);
         plog("route arrows: %d chevron(s) no longer in the game's icons: all %d recycled, laid again", lost, n);
@@ -1427,15 +1704,23 @@ void arrowsTick(double now) {
     const bool any = w.placed || w.hidden || w.slides || w.aimed || w.gaveUp || w.setDown || w.nudges || w.hintsPlaced || w.hintsHidden;
     if (now - w.since < 10.0 || !any) return;
     plog("route arrows: %d shown, %d hint(s)%s; in %.0f s %d placed, %d of them with no ground found, "
-         "%d probe(s) with no slope given, %d set down, %d hidden, %d slide(s), %d aimed, %d given up, "
+         "%d laid before the first, %d taken off the far end, "
+         "%d probe(s) with no slope given, %d set down, %d hidden, %d slide(s), %d aimed, %d given up "
+         "(far %d/%d/%d/%d by distance/turn/level/end, alone %d/%d landed/unmoved), "
          "nudged %d time(s); hints %d placed, %d hidden; up to %d route points read a tick; "
-         "tick worst %.3f ms, mean %.4f ms; %d borrowed height(s) off by %.2f m on average, %.2f at most; "
-         "%d laid beside the route; the route over or under the car in %d tick(s); %d lane step(s) eased; "
+         "tick worst %.3f ms, mean %.4f ms, %d move(s); %d borrowed height(s) off by %.2f m on average, %.2f at most; "
+         "%d set down by over %.1f m, %d of them within %.0f m; "
+         "%d laid beside the route; the route over or under the car in %d tick(s), in the air in %d tick(s); "
+         "%d lane step(s) eased; "
          "%d page query(ies), %.3f ms in all",
          int(g_run.arrows.size()), int(g_near.arrows.size()), g_arrowsWaiting ? " (no route)" : "", now - w.since, w.placed, w.noGround,
-         w.noSlope, w.setDown, w.hidden, w.slides, w.aimed, w.gaveUp, w.nudges, w.hintsPlaced, w.hintsHidden, w.points, w.worst * 1000.0,
-         w.sum / w.ticks * 1000.0, w.borrowedDown, w.borrowedDown ? w.borrowedOff / w.borrowedDown : 0.0,
-         w.borrowedOffMost, w.beside, w.stacked, w.steps, g_asksWindow.n, g_asksWindow.sum * 1000.0);
+         w.refilled, w.trimmed, w.noSlope, w.setDown, w.hidden, w.slides, w.aimed, w.gaveUp, w.tails[0], w.tails[1],
+         w.tails[2], w.tails[3],
+         w.landed, w.unmoved, w.nudges, w.hintsPlaced, w.hintsHidden, w.points, w.worst * 1000.0,
+         w.sum / w.ticks * 1000.0, w.moves, w.borrowedDown, w.borrowedDown ? w.borrowedOff / w.borrowedDown : 0.0,
+         w.borrowedOffMost, w.bigDown, kSetDownBig, w.bigDownNear, kSetDownNear, w.beside, w.stacked, w.airborne,
+         w.steps,
+         g_asksWindow.n, g_asksWindow.sum * 1000.0);
     w = ArrowCount{};
     w.since = now;
     g_asksWindow = PageAsks{};
@@ -1475,7 +1760,10 @@ void resetState() {
     g_notWanted = nullptr;
     g_run = probe::ArrowRun{};
     g_near = probe::ArrowRun{};
+    g_nearWithin = probe::kNearWithinDefault;
     g_arrowsOff = 0;
+    g_stepAt = -1;
+    g_gapSaid = false;
     newNudgeWatch();
     g_aimsLeft = 0;
     for (probe::RouteLine* l :
@@ -1573,7 +1861,8 @@ void onDistance(int kind, int metres) {
     g_rowsTouched = true;
     if (metres >= probe::kArrowReachLeast && metres <= probe::kArrowReachMost) g_sets[kind].reach = metres;
 }
-// A new way to pulse takes effect at the next tick: the wave's clock runs on from where it is, at the new pace.
+// A new way to pulse takes effect at the next tick: the wave's clock runs on from where it is, at the new pace, or with
+// Follows Music and a beat is brought to the beat from there (probe::clockTo).
 void onPulse(int kind, int picked) {
     g_rowsTouched = true;
     if (picked >= 0 && picked < kPulseChoices) g_sets[kind].pulse = picked;
@@ -1583,11 +1872,16 @@ void onLane(int kind, int picked) {
     g_rowsTouched = true;
     if (picked >= 0 && picked < kLaneChoices) g_sets[kind].lane = picked;
 }
-// The switches the tick reads as it goes (Nearby Route Hints at the next look along the route, Only In A Vehicle, Fade
-// When Stopped). setting: the row's, in its kind's values.
+// The switch the tick reads as it goes (Only In A Vehicle). setting: the row's, in its kind's values.
 void onSetting(bool& setting, bool on) {
     g_rowsTouched = true;
     setting = on;
+}
+// The numbers with an Off the tick reads as it goes (Route Preview, which the tick follows at once, and the next
+// look along the route; Fade When Stopped). setting: the row's, in its kind's values; 0 (Off), or least to most.
+void onSetting(int& setting, int value, int least, int most) {
+    g_rowsTouched = true;
+    if (value == 0 || (value >= least && value <= most)) setting = value;
 }
 
 // The State text. The arrows' count names the kind of the route they follow first: "Mission route: 48 arrows".

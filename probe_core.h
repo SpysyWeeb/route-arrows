@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace probe {
@@ -21,16 +22,17 @@ constexpr float kDegToRad = 0.017453292519943295f;
 // front as the car drives and replaces them all on a reroute, so nothing here relies on a distance from the line's
 // first point staying the same from one tick to the next: each arrow keeps its own position and direction, which only
 // a slide changes.
-// The Distance and Spacing rows' ranges, whole metres along the route: how far ahead of the car the farthest arrow may
-// lie (the reach), and how far apart two arrows lie.
+// The Draw Distance and Spacing rows' ranges, whole metres along the route: how far ahead of the car the farthest arrow
+// may lie (the reach), and how far apart two arrows lie.
 constexpr int kArrowReachLeast = 50, kArrowReachDefault = 200, kArrowReachMost = 600;
 constexpr int kArrowSpacingLeast = 3, kArrowSpacingMost = 10;
 constexpr float kArrowFirst = 8.f;                // a fresh line of arrows starts this far ahead
 constexpr float kArrowFade = 8.f;                 // an arrow fades out over this before the car's front reaches it
 constexpr float kArrowOffRoute = 2.f;             // an arrow nearest one of the line's ends and further than this from
                                                   // it shows that the route changed
-// An arrow this far from the car in a straight line goes. It is the largest reach's rule at every reach, so that the
-// arrows out when the reach is cut stay until the car passes them.
+// An arrow this far from the car in a straight line goes: the car has left it. It is the largest reach's rule at every
+// reach, so that it never takes an arrow within the reach; one beyond a reach that was cut goes by the far end's own
+// rule (stepArrows).
 constexpr float kArrowFar = kArrowReachMost + 30.f;
 constexpr float kArrowReadBeyond = 40.f;          // the route is read until it is this much longer than the reach,
 constexpr int kArrowReadMax = 256;                // and at most this many points
@@ -51,8 +53,9 @@ constexpr float kGroundAgainWithin = 250.f;       // ...only those this near the
 constexpr int kAimMax = 4;                        // slides aimed in one tick at most (Props::aim probes where each ends)
 constexpr int kArrowMost = 70;  // the most arrows there can be, three of them being passed or placed: the game's icons
                                 // give no more (the plugin's chevron records, less the hints')
-// The reach in effect, whole metres: the Distance row's, or where the arrows lie too close together for that, as far as
-// kArrowMost of them go at the Spacing row's (3 m apart 201 m, 5 m apart 335 m; the largest reach from 9 m apart on).
+// The reach in effect, whole metres: the Draw Distance row's, or where the arrows lie too close together for that, as
+// far as kArrowMost of them go at the Spacing row's (3 m apart 201 m, 5 m apart 335 m; the largest reach from 9 m apart
+// on).
 constexpr int arrowReach(int reach, int spacing) { return std::min(reach, (kArrowMost - 3) * spacing); }
 static_assert(arrowReach(kArrowReachDefault, kArrowSpacingLeast) == kArrowReachDefault,
               "room for every arrow at the default reach and the closest spacing");
@@ -68,10 +71,16 @@ constexpr float kSlideTurn = 0.866f;  // ...or the route there points more than 
 constexpr float kSlideApart = 0.5f;   // a sliding arrow whose place is closer than this share of the spacing to the
                                       // arrow before it would land on it: it alone is given up
 constexpr double kSlideTau = 0.15;    // seconds: a slide closes 1 - 1/e of what is left in each of these (SlideRule::tau),
-constexpr float kSlideLeast = 3.f;    // ...and never slower than this, metres a second, so that it ends
-constexpr float kOnLine = 0.02f;      // a sliding arrow this close to its place has arrived
+constexpr double kSlideGain = 150.0;  // ...once its speed, which rises by this at most (metres a second, per second),
+                                      // has come up to that: it eases in from rest and out to its place
+constexpr float kSlideLeast = 0.3f;   // ...and never slower than this, metres a second: too slow to be seen, it only
+                                      // makes the slide end
+constexpr float kOnLine = 0.002f;     // a sliding arrow this close to its place has arrived: the last step is too small
+                                      // to be seen
 constexpr double kRouteSettle = 0.3;  // seconds the route must stay elsewhere (or away) before arrows are given up
 constexpr double kCrossFade = 0.3;    // seconds an arrow that is given up takes to fade out
+constexpr double kFadeIn = 0.3;       // seconds a chevron laid takes to show fully: as long as kCrossFade, so that a
+                                      // line laid again is a cross-fade
 constexpr double kStepMost = 0.1;     // seconds: a longer gap between two steps counts as this much
 
 inline double flatDist(V3 a, V3 b) {
@@ -114,6 +123,11 @@ inline double lineLength(const RouteLine& l) { return l.at.empty() ? 0.0 : l.at.
 // own height) lies on another level: a car park's storeys lie 3 m and more apart, a road over a road further; the
 // car's origin lies under a metre over its road.
 constexpr float kLevelSame = 2.f;
+// A part of the line on p's level is p's place only if it lies no more than this further from p (x and y) than the
+// nearest part of all. A car park's storey or a road over a road is at hand where the car is on it; a car in the air
+// is more than kLevelSame over the road under it, and on rolling ground a part of the route far along it may lie at
+// the car's height: that is no place for it.
+constexpr float kLevelNear = 10.f;
 
 struct LineSpot {
     double along;      // from the line's first point to the nearest point; before the first point and beyond the last
@@ -121,19 +135,23 @@ struct LineSpot {
     double off;        // from the point to the nearest point
     bool first, last;  // the nearest point is the line's first point, or its last
     bool level = true;     // the nearest point lies within kLevelSame of p's height: it is the nearest of those that
-                           // do. false: the line has none, and it is the nearest of all
+                           // do, and lies no more than kLevelNear further from p than the nearest of all. false: the
+                           // line has none so near, and it is the nearest of all
     bool stacked = false;  // level, and a point of the line on another level lies nearer p (x and y) than it
 };
 
-// The point of the line nearest to p, x and y only, of those on p's level where the line has one: each segment's
-// nearest point to p (flat) has its height by the share of the way along the segment, and a segment whose point lies
-// within kLevelSame of p's height beats one whose point does not; between two alike the nearer wins, the earlier on a
-// tie. So where the route passes over or under itself, a place is taken on its own level. With every height of the
-// line the same, and with heights that are not numbers (level with nothing), the result is the nearest point of all,
-// as by x and y alone, to the bit. Needs two points or more.
+// The point of the line nearest to p, x and y only, of those on p's level where the line has one near enough: each
+// segment's nearest point to p (flat) has its height by the share of the way along the segment, and is on p's level
+// when it lies within kLevelSame of p's height. Two are kept: the nearest of the segments on p's level, and the nearest
+// of those that are not, the earlier on a tie. The level one is the place when it lies no more than kLevelNear further
+// from p than the other (or there is no other); else the other is, not level. So where the route passes over or under
+// itself, a place is taken on its own level, which is at hand; and a car in the air keeps its place on the road under
+// it, as by x and y alone, though a part of the route further along lies at its height. With every height of the line
+// the same, and with heights that are not numbers (level with nothing), the result is the nearest point of all, as by x
+// and y alone, to the bit. Needs two points or more.
 inline LineSpot project(const RouteLine& l, V3 p) {
-    LineSpot best{};
-    double otherOff = std::numeric_limits<double>::infinity();  // the nearest point of a segment not on p's level
+    LineSpot on{}, other{};  // the nearest point on p's level, and the nearest not
+    bool anyOn = false, anyOther = false;
     const size_t n = l.pts.size();
     for (size_t i = 0; i + 1 < n; ++i) {
         const V3 a = l.pts[i], b = l.pts[i + 1];
@@ -144,13 +162,18 @@ inline LineSpot project(const RouteLine& l, V3 p) {
         const double ex = px - ux * t, ey = py - uy * t, off = std::sqrt(ex * ex + ey * ey);
         const double z = a.z + t / len * (double(b.z) - a.z);
         const bool level = std::fabs(z - p.z) <= kLevelSame;
-        if (!level) otherOff = std::min(otherOff, off);
-        if (i > 0 && (level != best.level ? !level : off >= best.off)) continue;
+        LineSpot& best = level ? on : other;
+        bool& any = level ? anyOn : anyOther;
+        if (any && off >= best.off) continue;
         const bool first = i == 0 && s <= 0, last = i + 2 == n && s >= len;
         best = {l.at[i] + (first || last ? s : t), off, first, last, level};
+        any = true;
     }
-    best.stacked = best.level && otherOff < best.off;
-    return best;
+    if (anyOn && !(anyOther && on.off > other.off + kLevelNear)) {
+        on.stacked = anyOther && other.off < on.off;
+        return on;
+    }
+    return other;
 }
 
 // Whether an arrow whose nearest point on this tick's line is one of the line's two ends shows that the route changed.
@@ -519,14 +542,14 @@ inline Eased lineAhead(const RouteLine& was, const RouteLine& now, V3 car, float
     return e;
 }
 
-// ---- Nudge Me Over ------------------------------------------------------------------------------------------------------
+// ---- Lead Me Back ---------------------------------------------------------------------------------------------------
 // The game moves its route to the car's lane a second or two after the car has changed lanes, and holds it in another
-// lane where an exit comes up. With the Lane Changes row's Nudge Me Over the arrows lie on a nudge line instead: the line
-// ahead bent towards the car over the stretch nearest it. At the car it lies beside the route by the nudge's amount,
-// which is never more than the car's own distance from the route less kNudgeFrom, and from there it leads back onto the
-// route: the first few arrows start in front of the car and lead it onto the route, and every arrow beyond that stretch
-// lies on the route. Nothing counts lanes or guesses a lane's width, and the amount changes continuously as the car
-// moves. The nudge watch says how much, and over what stretch.
+// lane where an exit comes up. With the Lane Changes row's Lead Me Back the arrows lie on a nudge line instead: the
+// line ahead bent towards the car over the stretch nearest it. At the car it lies beside the route by the nudge's
+// amount, which is never more than the car's own distance from the route less kNudgeFrom, and from there it leads back
+// onto the route: the first few arrows start in front of the car and lead it onto the route, and every arrow beyond
+// that stretch lies on the route. Nothing counts lanes or guesses a lane's width, and the amount changes continuously
+// as the car moves. The nudge watch says how much, and over what stretch.
 constexpr float kNudgeFrom = 1.f;  // the car nearer than this to the route: no nudge (it wanders that much in its lane)
 // The most the line is bent aside: with the car kNudgeFrom + kNudgeMost (6 m, a lane and a half) from the route, from
 // where the nudge falls away, to none with the car kNudgeGone from the route: it is on another road.
@@ -640,16 +663,16 @@ inline double nudgeGone(double a) {
     return std::min(std::max((kNudgeGone - a) / (kNudgeGone - (kNudgeFrom + kNudgeMost)), 0.0), 1.0);
 }
 
-// The nudge watch, once a tick while the arrows are wanted, with Nudge Me Over and a route (the line ahead) of two points
-// or more: how far the line the arrows lie on is bent aside at the car, and over what stretch (Nudge). The amount is the
-// car's distance from the route less kNudgeFrom, kNudgeMost at most, falling away from kNudgeFrom + kNudgeMost to none
-// at kNudgeGone, times the share the route's turning ahead leaves (a car cuts a junction's corner: that is not a lane
-// change) and the share the car's direction leaves (a car that crosses the route, or drives against it, is not changing
-// lanes along it), each share in proportion between its two limits: so it changes continuously as the car moves, is
-// never more than the car's distance less kNudgeFrom, and is on the car's side. Which way the car drives is known only
-// while it moves: standing or slow, the share it last left is kept. The stretch leads back over kNudgeFor seconds at the
-// car's speed. The game's route jumping sideways at the car is reported (jumped). A new watch takes the car, the time
-// and the side: no nudge, no jump.
+// The nudge watch, once a tick while the arrows are wanted, with Lead Me Back and a route (the line ahead) of two
+// points or more: how far the line the arrows lie on is bent aside at the car, and over what stretch (Nudge). The
+// amount is the car's distance from the route less kNudgeFrom, kNudgeMost at most, falling away from kNudgeFrom +
+// kNudgeMost to none at kNudgeGone, times the share the route's turning ahead leaves (a car cuts a junction's corner:
+// that is not a lane change) and the share the car's direction leaves (a car that crosses the route, or drives against
+// it, is not changing lanes along it), each share in proportion between its two limits: so it changes continuously as
+// the car moves, is never more than the car's distance less kNudgeFrom, and is on the car's side. Which way the car
+// drives is known only while it moves: standing or slow, the share it last left is kept. The stretch leads back over
+// kNudgeFor seconds at the car's speed. The game's route jumping sideways at the car is reported (jumped). A new watch
+// takes the car, the time and the side: no nudge, no jump.
 inline Nudge nudgeStep(NudgeWatch& w, const RouteLine& route, V3 car, double now) {
     Nudge n{0, kNudgeFull, double(kNudgeFull) + kNudgeBackLeast, 0};
     if (route.pts.size() < 2) return n;
@@ -722,8 +745,8 @@ struct SlideRule {
     double speed;  // metres a second the domino's front runs ahead of the car; 0: no domino, every arrow starts at once
     double tau;    // the slide's time constant (kSlideTau's role)
 };
-constexpr SlideRule kSlideDomino{0.0, 200.0, kSlideTau};  // Nudge Me Over, Follow The Route: 200 m of arrows in a second
-constexpr SlideRule kSlideCalm{2.0, 30.0, 0.4};           // Calm: a route that comes back within 2 s moves nothing
+constexpr SlideRule kSlideDomino{0.0, 200.0, kSlideTau};  // Lead Me Back, Quick Shift: 200 m of arrows in a second
+constexpr SlideRule kSlideCalm{2.0, 30.0, 0.4};           // Slow Shift: a route that returns within 2 s moves nothing
 constexpr SlideRule kSlideAtOnce{0.0, 0.0, kSlideTau};    // the hints
 constexpr float kSlideTidy = 0.3f;  // while a domino runs, an arrow it has passed that is further than this from its
                                     // place slides too,
@@ -733,10 +756,6 @@ constexpr float kSlideTidy = 0.3f;  // while a domino runs, an arrow it has pass
 constexpr double kSlideTidyFrom = kSmoothHalf * double(kSmoothStep) + 1.0;
 constexpr float kAimAgain = 0.3f;  // a sliding arrow whose place has moved further than this from where its slide was
                                    // aimed is aimed again
-// An arrow held closely (in the stretch nearest the car where the line moves all the time, Nudge Me Over's) slides to
-// its place once it lies further than this from it, rather than kSlideFrom: it follows the line rather than steps after
-// it.
-constexpr float kSlideNear = 0.1f;
 
 struct PlacedArrow {
     V3 pos, dir;   // its place and the route's direction there; a slide changes them
@@ -751,6 +770,9 @@ struct PlacedArrow {
     bool reached = false;  // off, and the domino's front has come to it, but its aim was refused: it starts once it is
                            // aimed, and pulls the front back no more
     LinePoint aimed{};     // the place its slide was last aimed at (Props::aim)
+    double speed = 0;      // while it slides: its speed as its last step ended, metres a second (0 while it does not)
+    double laid = -std::numeric_limits<double>::infinity();  // when it was laid (long ago: it shows fully)
+    int byFront = kFadeSteps;  // the arrows' only: the step the car's front, near it, gives it (fadeArrows)
 };
 
 // The point `left` metres to the left of p (negative: to the right), square to its direction, at its height and
@@ -768,20 +790,36 @@ inline double waitsBeside(const PlacedArrow& last, const RouteLine& line, double
     return !last.sliding && last.offSince >= 0 && std::fabs(left) > kSlideFrom ? left : 0.0;
 }
 
+// A car in the air: the game may hand another route for a moment as the car jumps (one starting far away), and the
+// car's place on the route is not where it will land. While it is in the air, for kAirMost at most, a route that is
+// elsewhere or gone is waited out (holdArrows, lineGone).
+constexpr double kAirMost = 3.0;  // seconds in the air after which a route that is elsewhere is believed all the same
+struct Air { double since = -1; };   // since when the car is in the air (-1: it is not)
+// Whether the car is in the air and has been for kAirMost at most.
+inline bool airStep(Air& a, bool inAir, double now) {
+    if (!inAir) { a.since = -1; return false; }
+    if (a.since < 0) a.since = now;
+    return now - a.since <= kAirMost;
+}
+
 // What the arrows keep from one tick to the next.
 struct ArrowRun {
     std::vector<PlacedArrow> arrows;   // on the route, in route order, nearest first
     std::vector<PlacedArrow> leaving;  // given up: fading out, then taken away
-    double farSince = -1;              // since when the route is not where the arrows are, or away (-1: it is there)
+    double farSince = -1;              // since when the route is not where the arrows are, or away (-1: it is there);
+                                       // in the air the wait starts anew in every tick
+    double farFrom = -1;               // ...and since when it is so, the waits in the air included (-1: it is there)
     double last = -1;                  // the time of the last step (-1: none yet)
     // How far ahead of the car's place along the line the domino's front has come; infinite while none runs.
     double domino = std::numeric_limits<double>::infinity();
 };
 
-// How far the car's origin is short of the arrow's plane, along the direction the arrow was laid in.
-inline double aheadOf(const PlacedArrow& a, V3 car) {
-    return (double(a.pos.x) - car.x) * a.dir.x + (double(a.pos.y) - car.y) * a.dir.y;
+// How far the car's origin is short of the plane of an arrow at p, along the direction it points.
+inline double aheadOf(const LinePoint& p, V3 car) {
+    return (double(p.pos.x) - car.x) * p.dir.x + (double(p.pos.y) - car.y) * p.dir.y;
 }
+// The same for an arrow laid, along the direction it was laid in.
+inline double aheadOf(const PlacedArrow& a, V3 car) { return aheadOf(LinePoint{a.pos, a.dir}, car); }
 
 // ahead: how far the car's front is short of where the arrow goes. kFadeSteps from kArrowFade and more, falling with the
 // distance, 0 there and past it.
@@ -790,6 +828,28 @@ inline int fadeStep(double ahead) {
 }
 // The strength an arrow at that step shows: 0 at step 0, 1 fully shown.
 inline float fadeShare(int step) { return float(step) / float(kFadeSteps); }
+// The most a chevron laid `age` seconds ago shows: rising evenly to kFadeSteps over kFadeIn, and kFadeSteps from then
+// on. Never 0, which is gone: a chevron shows from the tick it is laid in.
+inline int inStep(double age) {
+    if (!(age < kFadeIn)) return kFadeSteps;
+    return std::max(1, int(std::ceil(std::max(age, 0.0) / kFadeIn * kFadeSteps)));
+}
+
+// Why the first far arrow of a tick is far (holdArrows): it lies further than kSlideMost from its place; the line there
+// points more than 30 degrees away from it (kSlideTurn); its place lies on another level of the line; or it lies
+// nearest one of the line's ends, and the end rule said it is far (AtEnd::Far).
+enum class Far { None, Distance, Turn, Level, End };
+// Why arrows were given up in a tick (holdArrows, for the log): the far tail, which goes once the line has been
+// elsewhere for kRouteSettle, and the arrows given up alone, at once. One nearest one of the line's ends that the end
+// rule gives up alone (AtEnd::GiveUp, the hints' rule; the arrows' never does) is counted in Held::gaveUp only.
+struct GivenUp {
+    Far reason = Far::None;  // why the first far arrow of the tick is far (None: there is none),
+    double farBy = 0;        // ...how far it lies from its place (flat, metres),
+    double farAhead = 0;     // ...and how far ahead of the car it lies, along the line
+    int tail = 0;            // the far tail's arrows given up in this tick, from that one on
+    int landed = 0;          // arrows given up alone: one that would land on the arrow before it (kSlideApart),
+    int unmoved = 0;         // ...and one whose chevron the props object could not move
+};
 
 struct ArrowTick {
     int passed, distant, placed;  // arrows the car passed, arrows left far behind, arrows laid
@@ -799,14 +859,21 @@ struct ArrowTick {
     double offFrom, offTo;        // ...how far ahead of the car along the line the nearest and the farthest of them lie,
     double offMost;               // ...and the furthest one of them is from its place
     int gaveUp;                   // arrows given up this tick: they fade out over kCrossFade, then go
+    int trimmed;                  // arrows given up at the far end, their place more than a spacing beyond the reach
+                                  // (not in gaveUp, nor in given: the route did not change)
     bool noRoute;                 // fewer than two route points
     bool starved;                 // a place went unfilled: the props object could not lay an arrow there
     int beside;                   // arrows of `placed` laid beside the line, in line with its last arrow, which waits
                                   // off its place,
     double besideLeft;            // ...and how far to the left of the line (negative: to the right); 0 with none
+    int refilled;                 // arrows of `placed` laid before the first one: the car backed up
     bool stacked;                 // the line passes over or under the car: its place is taken on its own level
     bool otherLevel;              // the first far arrow's place lies on another level of the line (Held),
     double levelBy;               // ...this much above the arrow (negative: below)
+    GivenUp given;                // why arrows were given up, and the first far arrow is far (Held)
+    double rodeOut;               // a wait for the route that ended in this tick with the arrows kept (the route is
+                                  // back), having lasted longer than kRouteSettle (the car was in the air): how long it
+                                  // lasted; else 0 (Held)
 };
 
 // The props object carries out what is decided: hide(handle) takes an arrow off the road and frees its handle,
@@ -823,7 +890,7 @@ int recycleArrows(ArrowRun& run, Props& props) {
     const int n = int(run.arrows.size() + run.leaving.size());
     run.arrows.clear();
     run.leaving.clear();
-    run.farSince = run.last = -1;
+    run.farSince = run.farFrom = run.last = -1;
     run.domino = std::numeric_limits<double>::infinity();
     return n;
 }
@@ -843,12 +910,12 @@ inline void giveUpAll(ArrowRun& run, double now, double fadeFor = kCrossFade) {
     run.domino = std::numeric_limits<double>::infinity();
 }
 
-// The line the arrows lie on has moved under them, but perhaps by less than kSlideFrom at each (Nudge Me Over: the
+// The line the arrows lie on has moved under them, but perhaps by less than kSlideFrom at each (Lead Me Back: the
 // game's route jumping a lane to the car, whose nudge had bent the arrows nearest it most of the way there; or the nudge
-// ending, whose last steps the arrows of its stretch followed only where a step moved their place more than
-// kSlideNear), so that the step that held them against it found none off, and started no domino: one starts at the car,
-// unless one runs, and in the steps that follow takes along every arrow it passes that lies more than kSlideTidy from
-// its place (holdArrows). With none such, it ends in the next step.
+// ending, which leaves the arrows of its stretch where its line lay, or a little behind it by their slides' lag, held
+// closely no more), so that the step that held them against it found none off, and started no domino: one starts at
+// the car, unless one runs, and in the steps that follow takes along every arrow it passes that lies more than
+// kSlideTidy from its place (holdArrows). With none such, it ends in the next step.
 inline void startDomino(ArrowRun& run) {
     if (std::isinf(run.domino)) run.domino = 0;
 }
@@ -856,24 +923,37 @@ inline void startDomino(ArrowRun& run) {
 inline double flatDot(V3 a, V3 b) { return double(a.x) * b.x + double(a.y) * b.y; }
 
 // Fading over the kArrowFade before the car's origin comes within nose of the arrow's plane, from the front: the first
-// arrow that shows fully and stays so ends it, every one after it being taken to be further on. Round a bend that comes
-// back towards the car one may not be: it keeps the step it last showed until the fade reaches it again, which keeps
-// the arrows round a hairpin shown though the car's origin has crossed their planes.
+// arrow that the front's rule shows fully, and showed fully before, ends that rule, every one after it being taken to
+// be further on. Round a bend that comes back towards the car one may not be: it keeps the step the rule last gave it
+// (byFront) until the rule reaches it again, which keeps the arrows round a hairpin shown though the car's origin has
+// crossed their planes. Each arrow shows the lesser of that step and what its fade in allows (inStep), at the time
+// `now`; the rule keeps its own step apart from the one shown, so that arrows fading in do not stretch it over the
+// whole line. The props object is told a step only when it changes.
 template <class Props>
-void fadeArrows(std::vector<PlacedArrow>& arrows, V3 car, double nose, Props& props) {
+void fadeArrows(std::vector<PlacedArrow>& arrows, V3 car, double nose, double now, Props& props) {
+    bool front = true;  // still among the arrows the car's front is near
     for (PlacedArrow& a : arrows) {
-        const int step = fadeStep(aheadOf(a, car) - nose);
-        if (step == a.step && step == kFadeSteps) break;
+        if (front) {
+            const int nearFront = fadeStep(aheadOf(a, car) - nose);  // not `near`: windows.h makes that a macro
+            front = !(nearFront == a.byFront && nearFront == kFadeSteps);
+            a.byFront = nearFront;
+        }
+        const int step = std::min(a.byFront, inStep(now - a.laid));
         if (step != a.step) props.fade(a.prop, step);
         a.step = step;
     }
 }
 
-// One step of an arrow's slide to q, d metres away (flat), dt seconds after the step before. It closes the share
-// 1 - e^(-dt / tau) of the way, or what kSlideLeast covers in dt if that is more, z too; its direction turns by the same
-// share, kept flat. Within kOnLine of q it takes it exactly, and the slide ends. The arrow takes its new place only once
-// the props object has moved its chevron there, told the share this step closes (1 in the step that arrives); false
-// when it could not, and the arrow is then as it was, where its chevron still is.
+// One step of an arrow's slide to q, d metres away (flat), dt seconds after the step before. It eases in and out: the
+// step covers what its speed, rising by kSlideGain a second at most from the speed it had as its last step ended (from
+// rest when it did not slide), covers in dt, but no more than the share 1 - e^(-dt / tau) of the way that is left, and
+// no less than what kSlideLeast covers in dt. The easing in's step takes half the rise its speed makes in dt (the speed
+// rising evenly over it), so that the slide's course is the same at any frame rate. z goes by the same share of the
+// way, and its direction turns by it, kept flat. Within kOnLine of q it takes it exactly, and the slide ends, its speed
+// 0; else its speed is the easing in's as the step ends, or the easing out's (what is left, over tau), kSlideLeast at
+// least. The arrow takes its new place only once the props object has moved its chevron there, told the share this step
+// closes (1 in the step that arrives); false when it could not, and the arrow is then as it was, where its chevron
+// still is.
 template <class Props>
 bool slideArrow(PlacedArrow& a, const LinePoint& q, double d, double dt, double tau, Props& props) {
     if (!(dt > 0)) {  // no time has passed: nothing moves
@@ -881,8 +961,15 @@ bool slideArrow(PlacedArrow& a, const LinePoint& q, double d, double dt, double 
         return true;
     }
     PlacedArrow b = a;
-    const double f = d > kOnLine ? std::min(1.0, std::max(1.0 - std::exp(-dt / tau), kSlideLeast * dt / d)) : 1.0;
+    const double v0 = a.sliding ? a.speed : 0.0;            // from rest, unless it slides already
+    const double ease = d * (1.0 - std::exp(-dt / tau));    // the easing out
+    const double gain = (v0 + kSlideGain * dt / 2) * dt;    // the easing in
+    const double step = std::max(std::min(ease, gain), kSlideLeast * dt);
+    const double f = d > kOnLine ? std::min(1.0, step / d) : 1.0;
     b.sliding = (1.0 - f) * d > kOnLine;
+    b.speed = !b.sliding  ? 0.0
+              : gain < ease ? v0 + kSlideGain * dt
+                            : std::max((1.0 - f) * d / tau, double(kSlideLeast));
     if (!b.sliding) {
         b.pos = q.pos;
         b.dir = q.dir;
@@ -929,9 +1016,12 @@ int fadeLeaving(ArrowRun& run, double now, Shown shown, Props& props) {
 }
 
 // No line to hold the arrows against: from farSince on, which stays set while there is none, and once that has lasted
-// kRouteSettle, every arrow is given up. Until then nothing is. Returns how many were given up.
-inline int lineGone(ArrowRun& run, double now) {
-    if (run.farSince < 0) run.farSince = now;
+// kRouteSettle, every arrow is given up. Until then nothing is. While airborne (airStep) the wait starts anew in every
+// tick, so that the arrows go only once there has been no line for kRouteSettle after the car is down again (or
+// kAirMost is over). Returns how many were given up.
+inline int lineGone(ArrowRun& run, bool airborne, double now) {
+    if (run.farSince < 0) run.farSince = run.farFrom = now;
+    if (airborne) run.farSince = now;
     if (now - run.farSince < kRouteSettle) return 0;
     const int n = int(run.arrows.size());
     giveUpAll(run, now);
@@ -949,45 +1039,55 @@ struct Held {
     double offMost;         // ...and the furthest one of them is from its place
     bool otherLevel;        // the first far arrow's place lies on another level of the line,
     double levelBy;         // ...this much above the arrow (negative: below)
+    GivenUp given;          // why arrows were given up (of gaveUp), and the first far arrow is far
+    double rodeOut;         // a wait for the line that ended with the arrows kept, if it lasted longer than
+                            // kRouteSettle: how long it lasted; else 0
 };
 
-// The arrows held against a line, in their order along it, me being the car's place along it: an arrow lies its
-// place's `along` less me ahead of the car. One between the line's ends that lies within kSlideFrom of its place there
-// (the line's point nearest to it) stays as it is. One further off is off (since offSince, anew when its place moves on
-// by more than kSlideFrom): once that has lasted rule.wait it is due, and it slides to its place when the domino's
-// front reaches it, so that a route that moves over a lane or two takes the arrows across, one after another from the
-// car outwards, rather than laying them again. The front moves on rule.speed * dt first; a due arrow nearer than it
-// pulls it back to itself and that much beyond (only the first due arrow can), which starts a domino at the nearest
-// arrow the route moved; the front is kept while an arrow slides, or a due one or one it takes along waits, and is
-// infinite otherwise. With rule.speed 0 there is no domino: every due arrow starts at once. While a domino runs, it
-// takes along an arrow it has passed that lies more than kSlideTidy from its place, and more than kSlideTidyFrom along
-// the line (one that is all but on its place after the route jumped to the car whose nudge had bent it most of the way
-// there, or one of the nudge's stretch as the nudge ends; startDomino starts a domino for such arrows when none is
-// off). An arrow starts only once props.aim has found what it will lie on where it slides to; refused, it waits as it
-// was and tries again in the next tick, and pulls the front back no more. A sliding arrow whose place has moved more
-// than kAimAgain from where it was aimed is aimed again; refused, it slides on towards where it was aimed, and tries
-// again in the next tick. One whose place is too far, or where the line points another way, is far, whether it waits
-// or slides: it and every arrow after it are the far tail, untouched, and go once the line has been elsewhere for
+// The arrows held against a line, in their order along it, me being the car's place along it: an arrow lies its place's
+// `along` less me ahead of the car. One between the line's ends that lies within kSlideFrom of its place there (the
+// line's point nearest to it) stays as it is. One further off is off (since offSince, anew when its place moves on by
+// more than kSlideFrom): once that has lasted rule.wait it is due, and it slides to its place when the domino's front
+// reaches it, so that a route that moves over a lane or two takes the arrows across, one after another from the car
+// outwards, rather than laying them again. The front moves on rule.speed * dt first; a due arrow nearer than it pulls
+// it back to itself and that much beyond (only the first due arrow can), which starts a domino at the nearest arrow the
+// route moved; the front is kept while an arrow slides, or a due one or one it takes along waits, and is infinite
+// otherwise. With rule.speed 0 there is no domino: every due arrow starts at once. While a domino runs, it takes along
+// an arrow it has passed that lies more than kSlideTidy from its place, and more than kSlideTidyFrom along the line
+// (one that is all but on its place after the route jumped to the car whose nudge had bent it most of the way there, or
+// one of the nudge's stretch as the nudge ends; startDomino starts a domino for such arrows when none is off). An arrow
+// starts only once props.aim has found what it will lie on where it slides to; refused, it waits as it was and tries
+// again in the next tick, and pulls the front back no more. A sliding arrow whose place has moved more than kAimAgain
+// from where it was aimed is aimed again; refused, it slides on towards where it was aimed, and tries again in the next
+// tick. Aimed again at a place further than kSlideFrom from the one before (its place leapt), it starts its slide anew
+// from rest (PlacedArrow::speed). One whose place is too far, or where the line points another way, is far, whether it
+// waits or slides: it and every arrow after it are the far tail, untouched, and go once the line has been elsewhere for
 // kRouteSettle (farSince), so that a route the game recalculates for a moment changes nothing. So is one between the
-// line's ends when the line has no point on its level (project): it is never moved to a storey above or below, nor
-// kept there as on its place (otherLevel and levelBy say where that place lies). One that would land on
-// the arrow before it, or whose chevron the props object cannot move, is given up at once as it starts or slides,
-// rather than left where the route was. One nearest one of the line's ends is never moved there (the end segments
-// extended are not the road): atEnd(LineSpot) says what becomes of it. A kept, waiting or sliding arrow is copied down
-// to `kept`; the first far one ends the judging. Arrows laid at the far end while the line's last arrow waits off its
-// place are laid in line with it, and wait as it does (stepArrows), so that the domino takes them across in their turn.
+// line's ends when the line has no point on its level near it (project): it is never moved to a storey above or below,
+// nor kept there as on its place (otherLevel and levelBy say where that place lies). While airborne (airStep) the far
+// tail's wait starts anew in every tick, so that it goes only once the line has stayed elsewhere for kRouteSettle after
+// the car is down again (or kAirMost is over); a wait that ends with the line back and arrows kept, having lasted
+// longer than kRouteSettle (since farFrom), is said in rodeOut. One that would land on the arrow before it,
+// or whose chevron the props object cannot move, is given up at once as it starts or slides, rather than left where the
+// route was. One nearest one of the line's ends is never moved there (the end segments extended are not the road):
+// atEnd(LineSpot) says what becomes of it. A kept, waiting or sliding arrow is copied down to `kept`; the first far one
+// ends the judging. Arrows laid at the far end while the line's last arrow waits off its place are laid in line with
+// it, and wait as it does (stepArrows), so that the domino takes them across in their turn.
 // tight: the stretch ahead of the car, along the line, whose arrows are held closely (0: none), where the line moves all
-// the time rather than in a jump (Nudge Me Over's). An arrow there, and more than kSlideTidyFrom along the line (nearer
-// its first point the smoothed line itself moves), is near: it is off once it lies further than kSlideNear from its
-// place, and is then due at once, whatever the rule's wait, and starts at once, whatever the domino's front, which it
-// neither pulls back nor keeps running while it waits or slides. So it follows its place with the slide's own easing.
-// The far rule, the aims, landing on the arrow before it and the ends are as for every arrow, and so are the counts in
-// Held, which are of the arrows further than kSlideFrom from their place.
+// the time rather than in a jump (Lead Me Back's). An arrow there, and more than kSlideTidyFrom along the line (nearer
+// its first point the smoothed line itself moves), is near: it is off once it lies further than kOnLine from its place,
+// and is then due at once, whatever the rule's wait, and starts at once, whatever the domino's front, which it neither
+// pulls back nor keeps running while it waits or slides. So it follows its place closely, by the slide's own law: onto
+// it whenever it lies more than kOnLine away while the place moves slower than kSlideLeast, and in every tick, about
+// the place's speed times tau behind it, while it moves faster. It is aimed only once its place has moved more than
+// kAimAgain from where it was last aimed, not at every start. The far rule, landing on the arrow before it and the ends
+// are as for every arrow, and so are the counts in Held, which are of the arrows further than kSlideFrom from their
+// place.
 template <class Props, class EndRule>
 Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule& rule, double tight, float spacing, double dt,
-                double now, EndRule atEnd, Props& props) {
+                bool airborne, double now, EndRule atEnd, Props& props) {
     constexpr double kNone = std::numeric_limits<double>::infinity();
-    Held h{0, 0, kNone, -kNone, 0.0, false, 0.0};
+    Held h{0, 0, kNone, -kNone, 0.0, false, 0.0, {}, 0.0};
     std::vector<PlacedArrow>& arrows = run.arrows;
     const bool domino = rule.speed > 0;
     const bool tidying = domino && run.domino < kNone;  // a domino runs since an earlier tick
@@ -995,6 +1095,11 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
     bool runsOn = false;                                // an arrow that is not near slides, or a due one or one the
                                                         // domino takes along has not started
     double prevAlong = -kNone;
+    auto farIs = [&](Far why, double by, double ahead) {  // the first far arrow: why, how far off its place and ahead
+        h.given.reason = why;
+        h.given.farBy = by;
+        h.given.farAhead = ahead;
+    };
     size_t kept = 0, i = 0;
     for (; i < arrows.size(); ++i) {
         PlacedArrow& a = arrows[i];
@@ -1002,11 +1107,15 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
         if (!s.level && !s.first && !s.last) {  // its place lies on another level: far
             h.otherLevel = true;
             h.levelBy = double(pointAlong(line, s.along).pos.z) - a.pos.z;
+            farIs(Far::Level, s.off, s.along - me);
             break;
         }
         if (s.first || s.last) {
             const AtEnd end = atEnd(s);
-            if (end == AtEnd::Far) break;
+            if (end == AtEnd::Far) {
+                farIs(Far::End, s.off, s.along - me);
+                break;
+            }
             if (end == AtEnd::GiveUp) {
                 giveUp(run, a, now);
                 ++h.gaveUp;
@@ -1014,13 +1123,18 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
             }
             // Never moved at an end: one whose slide an end overtakes stops where it is, and one off waits no more.
             a.sliding = a.reached = false;
+            a.speed = 0;
             a.offSince = -1;
         } else {
             const LinePoint q = pointAlong(line, s.along);
             const double d = flatDist(a.pos, q.pos), ahead = s.along - me;
             const bool closely = tight > 0 && ahead <= tight && s.along > kSlideTidyFrom;  // near: held closely
-            const bool off = !a.sliding && d > (closely ? kSlideNear : kSlideFrom), along = flatDot(q.dir, a.dir) >= kSlideTurn;
-            if ((off || a.sliding) && (d > kSlideMost || !along)) break;
+            const bool off = !a.sliding && d > (closely ? kOnLine : kSlideFrom);
+            const bool along = flatDot(q.dir, a.dir) >= kSlideTurn;
+            if ((off || a.sliding) && (d > kSlideMost || !along)) {
+                farIs(d > kSlideMost ? Far::Distance : Far::Turn, d, ahead);
+                break;
+            }
             if (!off) a.reached = false;
             if (!off && !a.sliding) a.offSince = -1;
             if (off && (a.offSince < 0 || flatDist(q.pos, a.offAt) > kSlideFrom)) {
@@ -1030,7 +1144,7 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
             }
             const bool due = off && (closely || now - a.offSince >= rule.wait);
             if (due && domino && !a.reached && !closely) front = std::min(front, ahead + rule.speed * dt);
-            // Never a near arrow: one that is not off lies within kSlideNear of its place, well within kSlideTidy.
+            // Never a near arrow: one that is not off lies within kOnLine of its place, well within kSlideTidy.
             const bool tidy = tidying && !off && !a.sliding && along && d > kSlideTidy && s.along > kSlideTidyFrom;
             const bool starts = (due && (!domino || closely || ahead <= front)) || (tidy && ahead <= front);
             bool waits = due || tidy;  // due, or one the domino takes along, and not started
@@ -1039,19 +1153,29 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
                 if (s.along < prevAlong + kSlideApart * spacing) {
                     giveUp(run, a, now);
                     ++h.gaveUp;
+                    ++h.given.landed;
                     continue;
                 }
-                const bool aim = starts || flatDist(q.pos, a.aimed.pos) > kAimAgain, aimed = aim && props.aim(a.prop, q);
-                if (aimed) a.aimed = q;
-                if (starts && !aimed) {
+                // A near arrow is aimed only once its place has moved more than kAimAgain from where it was last aimed
+                // (one never aimed was aimed at the origin), as a sliding one is: it starts again every tick it is off.
+                const bool need = (starts && !closely) || flatDist(q.pos, a.aimed.pos) > kAimAgain;
+                const bool aimed = need && props.aim(a.prop, q);
+                if (aimed) {
+                    // A place that leapt (the game's route jumping to the car while it followed the nudge, or back
+                    // while it still slid) starts the slide anew from rest.
+                    if (a.sliding && flatDist(q.pos, a.aimed.pos) > kSlideFrom) a.speed = 0;
+                    a.aimed = q;
+                }
+                if (starts && need && !aimed) {
                     a.reached = due && !closely;
                 } else {
                     a.offSince = -1;
                     a.reached = waits = false;
-                    const LinePoint to = aim && !aimed ? a.aimed : q;
+                    const LinePoint to = need && !aimed ? a.aimed : q;
                     if (!slideArrow(a, to, flatDist(a.pos, to.pos), dt, rule.tau, props)) {
                         giveUp(run, a, now);
                         ++h.gaveUp;
+                        ++h.given.unmoved;
                         continue;
                     }
                     // Where it was aimed, but its place is not: it slides on, to be aimed again in the next tick.
@@ -1072,22 +1196,28 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
     run.domino = domino && runsOn ? front : kNone;
     arrows.erase(arrows.begin() + std::ptrdiff_t(kept), arrows.begin() + std::ptrdiff_t(i));
     if (kept == arrows.size()) {
-        run.farSince = -1;
+        // Arrows left: kept. None (given up for no line, or all passed): nothing to say.
+        if (run.farSince >= 0 && !arrows.empty() && now - run.farFrom > kRouteSettle) h.rodeOut = now - run.farFrom;
+        run.farSince = run.farFrom = -1;
         return h;
     }
-    if (run.farSince < 0) run.farSince = now;
+    if (run.farSince < 0) run.farSince = run.farFrom = now;
+    if (airborne) run.farSince = now;
     if (now - run.farSince >= kRouteSettle) {
         for (size_t k = kept; k < arrows.size(); ++k) giveUp(run, arrows[k], now);
-        h.gaveUp += int(arrows.size() - kept);
+        h.given.tail = int(arrows.size() - kept);
+        h.gaveUp += h.given.tail;
         arrows.erase(arrows.begin() + std::ptrdiff_t(kept), arrows.end());
-        run.farSince = -1;
+        run.farSince = run.farFrom = -1;
     }
     return h;
 }
 
 // One tick at the time `now`, in seconds. line: this tick's route; empty when there is none. car: its origin. spacing:
-// metres along the route between neighbours. reach: how far ahead of the car along the route an arrow is laid at most.
-// nose: how far ahead of the car's origin an arrow is gone (goneAt).
+// metres along the route between neighbours. reach: how far ahead of the car along the route an arrow is laid at most
+// (one more than a spacing beyond it goes). nose: how far ahead of the car's origin an arrow is gone (goneAt).
+// airborne: the car is in the air (airStep): a route that is elsewhere or gone is waited out until it is down again
+// (holdArrows, lineGone); arrows given up alone, passed or left far behind go as on the ground.
 //
 // The arrows on the route are held against this tick's line, nearest first (holdArrows): a lane change moves the line
 // of arrows across rather than laying it again, and arrows the route left go once it has been elsewhere for
@@ -1098,10 +1228,12 @@ Held holdArrows(ArrowRun& run, const RouteLine& line, double me, const SlideRule
 // 0: none).
 template <class Props>
 ArrowTick stepArrows(ArrowRun& run, const RouteLine& line, const SlideRule& rule, double tight, V3 car, float spacing,
-                     float reach, double nose, double now, Props& props) {
+                     float reach, double nose, bool airborne, double now, Props& props) {
     ArrowTick r{};
     const double dt = stepGap(run, now);
-    r.hidden = fadeLeaving(run, now, [&](const PlacedArrow& a) { return fadeStep(aheadOf(a, car) - nose); }, props);
+    // A leaving arrow never shows more than it did: one given up while it fades in fades out from what it showed.
+    auto leavingShows = [&](const PlacedArrow& a) { return std::min(a.step, fadeStep(aheadOf(a, car) - nose)); };
+    r.hidden = fadeLeaving(run, now, leavingShows, props);
     // Passed: the car's origin has come within nose of the arrow's plane. From the front of the order only, so arrows
     // further on, round a bend that comes back towards the car, stay.
     std::vector<PlacedArrow>& arrows = run.arrows;
@@ -1124,14 +1256,14 @@ ArrowTick stepArrows(ArrowRun& run, const RouteLine& line, const SlideRule& rule
     auto sliding = [&] { return int(std::count_if(arrows.begin(), arrows.end(), [](const PlacedArrow& a) { return a.sliding; })); };
     if (line.pts.size() < 2) {
         r.noRoute = true;
-        r.gaveUp = lineGone(run, now);
-        fadeArrows(arrows, car, nose, props);
+        r.gaveUp = lineGone(run, airborne, now);
+        fadeArrows(arrows, car, nose, now, props);
         r.sliding = sliding();
         return r;
     }
     const double lead = flatDist(car, line.pts[0]);
     const LineSpot me = project(line, car);
-    const Held h = holdArrows(run, line, me.along, rule, tight, spacing, dt, now,
+    const Held h = holdArrows(run, line, me.along, rule, tight, spacing, dt, airborne, now,
                               [&](const LineSpot& s) { return offRoute(s, line.whole, lead) ? AtEnd::Far : AtEnd::Stay; }, props);
     r.gaveUp = h.gaveUp;
     r.off = h.off;
@@ -1141,10 +1273,49 @@ ArrowTick stepArrows(ArrowRun& run, const RouteLine& line, const SlideRule& rule
     r.stacked = me.stacked;
     r.otherLevel = h.otherLevel;
     r.levelBy = h.levelBy;
-    // Placing, while no far tail waits in the way: beyond the farthest arrow, or from kArrowFirst ahead of the car's
-    // origin when there is none, up to the reach or the line's end; never before the line's first point, nor where the
-    // far rule would take the arrow again at once.
+    r.given = h.given;
+    r.rodeOut = h.rodeOut;
+    // The line's ends follow the car, while no far tail waits in the way. The far end comes back with a car that backs
+    // up: the last arrow is given up once its place lies more than a spacing beyond the reach. Placing lays up to the
+    // reach, so the spacing between the two keeps an arrow from being laid and taken in turn; driving forward or
+    // standing, nothing is taken, but for the few laid while the car was over ground that rises ahead (its place then
+    // lies up to kLevelNear on: project), which go when it is down again.
     if (run.farSince < 0) {
+        while (!arrows.empty() && project(line, arrows.back().pos).along > me.along + reach + spacing) {
+            giveUp(run, arrows.back(), now);
+            arrows.pop_back();
+            ++r.trimmed;
+        }
+        // The near end, which lays before the far end, as it is what the driver looks at (the two share kArrowPlaceMax
+        // a tick): arrows are laid before the first one, on the line a whole spacing apart, down to where a fresh line
+        // would start, kArrowFirst ahead of the car's origin both along the line and by the arrow's plane; the first
+        // place short of that ends it (no gaps). The car's front takes an arrow whose plane comes within the nose,
+        // which is half a metre or more short of kArrowFirst, so one laid here is not taken in the next tick, and a car
+        // rocking at the edge does not lay and take one in turn. Driving forward the first arrow lies at most the nose
+        // and a spacing ahead: none is laid here.
+        if (!arrows.empty()) {
+            const double from = std::max(me.along + kArrowFirst, 0.0);
+            double at = project(line, arrows.front().pos).along - spacing;
+            for (; r.placed < kArrowPlaceMax && at >= from; at -= spacing) {
+                const LinePoint p = pointAlong(line, at);
+                if (aheadOf(p, car) < kArrowFirst) break;
+                int prop = -1;
+                if (!props.place(p, &prop)) {
+                    r.starved = true;
+                    break;
+                }
+                arrows.insert(arrows.begin(), PlacedArrow{p.pos, p.dir, prop, kFadeSteps, false, 0.0, 0.0});
+                arrows.front().laid = now;
+                // Not shown fully by the front's rule before (fadeArrows), so that the rule does not end at it but
+                // goes on to the arrows after it, which it may have dimmed while they were the nearest.
+                arrows.front().byFront = 0;
+                ++r.placed;
+                ++r.refilled;
+            }
+        }
+        // The far end's placing: beyond the farthest arrow, or from kArrowFirst ahead of the car's origin when there is
+        // none, up to the reach or the line's end; never before the line's first point, nor where the far rule would
+        // take the arrow again at once.
         // The line's last arrow waits beside the line (a lane change: the domino has not come to it, or the rule's wait
         // is not over): a new one is laid in line with it, as far to that side of its own place, and waits as it does,
         // off since the same time, so that it is due when that one is and the domino takes it across in its turn. So
@@ -1165,6 +1336,7 @@ ArrowTick stepArrows(ArrowRun& run, const RouteLine& line, const SlideRule& rule
                 break;
             }
             arrows.push_back({to.pos, to.dir, prop, kFadeSteps, false, 0.0, 0.0});
+            arrows.back().laid = now;
             if (left != 0) {
                 arrows.back().offSince = since;
                 arrows.back().offAt = p.pos;
@@ -1174,8 +1346,8 @@ ArrowTick stepArrows(ArrowRun& run, const RouteLine& line, const SlideRule& rule
             ++r.placed;
         }
     }
-    // After placing, so that an arrow laid within the fade shows its step from the tick it is laid in.
-    fadeArrows(arrows, car, nose, props);
+    // After placing, so that an arrow laid shows its step from the tick it is laid in.
+    fadeArrows(arrows, car, nose, now, props);
     r.sliding = sliding();
     return r;
 }
@@ -1224,38 +1396,50 @@ inline int routeSlot(SlotChoice& c, unsigned usable, double now) {
 
 // ---- when the arrows are not wanted -------------------------------------------------------------------------------------
 // The rows Only In A Vehicle and Fade When Stopped say when the arrows are not wanted: on foot, or once what they follow
-// has stood still for kIdleAfter. Then the plugin gives every arrow and hint up at once, to fade out over kIdleFade (a calm
-// fade, not kCrossFade's swap), and steps both runs with nothing to lie on, so nothing is laid until they are wanted again.
-constexpr double kIdleFade = 1.0;    // seconds an arrow given up because the arrows are not wanted takes to fade out
-constexpr double kIdleAfter = 10.0;  // seconds of standing still after which they are not wanted
-constexpr float kIdleRoom = 1.5f;    // staying this near (flat, metres) where the standing began is standing still: a car
-                                     // rocking on its springs stands still, one creeping on in a queue does not
+// has stood still for the Fade When Stopped row's seconds (`after`; 0: never). Then the plugin gives every arrow and
+// hint up at once, to fade out over kIdleFade (a calm fade, not kCrossFade's swap), and steps both runs with nothing to
+// lie on, so nothing is laid until they are wanted again.
+constexpr double kIdleFade = 1.0;  // seconds an arrow given up because the arrows are not wanted takes to fade out
+// The Fade When Stopped row's range: seconds of standing still after which the arrows are not wanted.
+constexpr int kIdleAfterDefault = 10, kIdleAfterLeast = 2, kIdleAfterMost = 30;
+constexpr float kIdleRoom = 1.5f;  // staying this near (flat, metres) where the standing began is standing still: a car
+                                   // rocking on its springs stands still, one creeping on in a queue does not
 
 // The watch for standing still.
 struct Idle {
     V3 at;              // where the standing began
     double since = -1;  // when it began (-1: no watch yet)
-    bool idle = false;  // it has lasted kIdleAfter
+    bool idle = false;  // it has lasted `after` (idleStep)
 };
 
-// One step of the watch at the time `now`, what the arrows follow being at pos: whether it has stood still for
-// kIdleAfter. A move further than kIdleRoom from where the standing began ends it at once, and a new watch starts there,
-// as one does at the first step. The plugin runs no step while the game is paused, and starts a new watch after a pause.
-inline bool idleStep(Idle& w, V3 pos, double now) {
+// One step of the watch at the time `now`, what the arrows follow being at pos: whether it has stood still for `after`
+// seconds (never with `after` 0 or less). A move further than kIdleRoom from where the standing began ends it at once,
+// and a new watch starts there, as one does at the first step. The plugin runs no step while the game is paused, and
+// starts a new watch after a pause.
+inline bool idleStep(Idle& w, V3 pos, double now, double after) {
     if (w.since < 0 || flatDist(pos, w.at) > kIdleRoom) w = Idle{pos, now, false};
-    w.idle = now - w.since >= kIdleAfter;
+    w.idle = after > 0 && now - w.since >= after;
     return w.idle;
 }
+
+// A stretch in which the plugin's step did not run: no tick came (the game held up, or not drawing), or the step
+// returned early (no player, no route read). The watches' clocks are stale after it: the first step after it moves them
+// on by it, as a pause does tick by tick, and starts a new watch for standing still, so that the stretch is neither
+// standing still nor time the wave ran.
+constexpr double kGapMost = 1.0;  // seconds: a longer time since the step last ran through, or was paused, is a gap
+// The gap before a step at `now`, `last` being when the step last ran through or was paused (negative: never): the
+// time since then when that is more than kGapMost, else 0.
+inline double gapBefore(double last, double now) { return last >= 0 && now - last > kGapMost ? now - last : 0.0; }
 
 // ---- hints: dimmer arrows where a later part of the route passes near the car -------------------------------------------
 // When a later part of the route, beyond the arrows ahead, passes near the car (the other side of a divided road that the
 // route comes back on), that stretch gets chevrons of its own: hints, dimmer than the arrows, pointing the way the route
 // runs there, showing more the nearer they are. They are a second ArrowRun, held against the stretch as the arrows are
-// against their line.
-constexpr float kNearIn = 60.f;      // a hint this near the car shows at its fullest,
-constexpr float kNearOut = 80.f;     // ...falling to nothing at this distance: beyond it there is none
+// against their line. How near: `within`, metres, which the caller hands in (the Route Preview row's): a hint
+// shows at its fullest within it, falling to nothing kNearBand beyond it, and there is none beyond that.
+constexpr int kNearWithinDefault = 60, kNearWithinLeast = 20, kNearWithinMost = 150;  // the row's range, whole metres
+constexpr float kNearBand = 20.f;    // metres beyond `within` over which a hint falls to nothing
 constexpr float kNearDim = 0.5f;     // a hint's strength at its fullest, as a share of an arrow's
-constexpr float kNearSpacing = 2.f;  // hints lie this many times the arrows' spacing apart
 constexpr float kNearClear = 3.f;    // no hint this close to the line ahead: there the arrows already are
 constexpr int kNearMost = 26;        // hints at most (with kArrowMost: every chevron record there is)
 constexpr int kNearPlaceMax = 2;     // hints laid in one tick at most
@@ -1284,20 +1468,21 @@ void walkRoute(const std::vector<V3>& route, F f) {
 }
 
 // The part of the route, further along it than `from`, that passes nearest the car: the point nearest the car of those
-// further along than from, grown both ways in turn over neighbours that are further along than from and within kNearOut
-// of the car too, kNearPoints in all at most, and one more point at each end so that it reaches beyond that distance.
-// At the low end that point is the route's point at from (on the segment that crosses it) when it lies at or before
-// from: the line ahead owns everything up to there. False, and out empty, when no point further along than from lies
-// within kNearOut, or the stretch has fewer than two points. along: where on the route its point nearest the car lies.
-// was: the stretch the last look found, which the hints lie on (not out): a point within kNearOut that lies on it
-// (within kArrowOffRoute) counts kNearKeep nearer than it is, so that two parts of the route about as near as each other
-// do not take turns, each turn giving every hint up. start: where on the route its first point lies (the route's path
-// length there, as lineAdd gives it), so that it can be smoothed as part of the route (smoothLine). A point more than
-// kLevelSame above or below the car is not near it, however near it lies flat: so no stretch is found on a storey
-// above or below, and a stretch ends where the route climbs out of the car's level. On a grade steeper than about 3 %
-// a stretch is shorter than kNearOut each way for it; accepted.
-inline bool nearStretch(const std::vector<V3>& route, V3 car, double from, RouteLine& out, double* along = nullptr,
-                        const RouteLine* was = nullptr, double* start = nullptr) {
+// further along than from, grown both ways in turn over neighbours that are further along than from and within the
+// hints' reach of the car too (within + kNearBand), kNearPoints in all at most, and one more point at each end so that
+// it reaches beyond that distance. At the low end that point is the route's point at from (on the segment that crosses
+// it) when it lies at or before from: the line ahead owns everything up to there. False, and out empty, when no point
+// further along than from lies within that reach, or the stretch has fewer than two points. along: where on the route
+// its point nearest the car lies. was: the stretch the last look found, which the hints lie on (not out): a point
+// within the reach that lies on it (within kArrowOffRoute) counts kNearKeep nearer than it is, so that two parts of the
+// route about as near as each other do not take turns, each turn giving every hint up. start: where on the route its
+// first point lies (the route's path length there, as lineAdd gives it), so that it can be smoothed as part of the
+// route (smoothLine). A point more than kLevelSame above or below the car is not near it, however near it lies flat: so
+// no stretch is found on a storey above or below, and a stretch ends where the route climbs out of the car's level. On
+// a grade steeper than about 3 % a stretch is shorter than the reach each way for it; accepted.
+inline bool nearStretch(const std::vector<V3>& route, V3 car, double from, float within, RouteLine& out,
+                        double* along = nullptr, const RouteLine* was = nullptr, double* start = nullptr) {
+    const double reach = double(within + kNearBand);
     lineClear(out);
     auto kept = [&](V3 p) { return was && was->pts.size() >= 2 && project(*was, p).off <= kArrowOffRoute; };
     auto level = [&](V3 p) { return std::fabs(double(p.z) - car.z) <= kLevelSame; };  // on the car's level
@@ -1306,7 +1491,7 @@ inline bool nearStretch(const std::vector<V3>& route, V3 car, double from, Route
     walkRoute(route, [&](V3 p, double at, int k) {
         const double off = flatDist(p, car);
         if (!(at > from) || !level(p) || off - kNearKeep >= bestKey) return true;  // not nearer, even counted as kept
-        const double key = off <= kNearOut && kept(p) ? off - kNearKeep : off;
+        const double key = off <= reach && kept(p) ? off - kNearKeep : off;
         if (key < bestKey) {
             best = k;
             bestKey = key;
@@ -1315,9 +1500,9 @@ inline bool nearStretch(const std::vector<V3>& route, V3 car, double from, Route
         }
         return true;
     });
-    if (best < 0 || bestOff > kNearOut) return false;
+    if (best < 0 || bestOff > reach) return false;
     // The neighbours that could belong to it: the unbroken runs of them just before it and just after it.
-    auto inside = [&](V3 p, double at) { return at > from && flatDist(p, car) <= kNearOut && level(p); };
+    auto inside = [&](V3 p, double at) { return at > from && flatDist(p, car) <= reach && level(p); };
     int before = 0, after = 0;
     walkRoute(route, [&](V3 p, double at, int k) {
         if (k < best) {
@@ -1365,16 +1550,26 @@ inline bool nearStretch(const std::vector<V3>& route, V3 car, double from, Route
     return true;
 }
 
-// The step a hint shows at this distance from the car: kNearDim of an arrow's full step within kNearIn, falling to 0 at
-// kNearOut and beyond.
-inline int nearStep(double dist) {
-    return int(std::ceil(kNearDim * std::min(std::max((kNearOut - dist) / (kNearOut - kNearIn), 0.0), 1.0) * kFadeSteps));
+// The step a hint shows at this distance from the car: kNearDim of an arrow's full step within `within`, falling to 0
+// at within + kNearBand and beyond.
+inline int nearStep(double dist, float within) {
+    const double share = std::min(std::max((double(within + kNearBand) - dist) / kNearBand, 0.0), 1.0);
+    return int(std::ceil(kNearDim * share * kFadeSteps));
 }
 
 // How far along the route the hints' part of it begins (nearStretch's from), with the car `me` along the line ahead:
-// where the arrows end, at the reach, but never nearer than kNearOut. Up to kNearOut the route's own way on lies within
-// kNearOut of the car wherever the road runs straight, and hints there would only carry the arrows on, dimmer.
-inline double nearFrom(double me, float reach) { return me + std::max(double(reach), double(kNearOut)); }
+// where the arrows end, at the reach, but never nearer than within + kNearBand. Up to there the route's own way on lies
+// within that of the car wherever the road runs straight, and hints there would only carry the arrows on, dimmer.
+inline double nearFrom(double me, float reach, float within) {
+    return me + std::max(double(reach), double(within + kNearBand));
+}
+
+// The hints' spacing, metres along their stretch: the arrows' (`spacing`), or as near it as kNearMost hints can cover
+// the hints' range at. A straight stretch through the range is at most 2 (within + kNearBand) long, so kNearMost hints
+// at that gap reach both of its ends, and the run does not end while it still shows.
+inline float nearSpacing(float spacing, float within) {
+    return std::max(spacing, 2.f * (within + kNearBand) / float(kNearMost - 1));
+}
 
 // Whether p lies beside the line ahead where the arrows are: within kNearClear of it, on its level, between aheadFrom
 // (the car's place along it) and aheadTo (where the arrows end), not off one of its ends. The line goes on behind the
@@ -1394,31 +1589,31 @@ struct NearTick {
 
 // One tick of the hints at the time `now`, with the same props object as the arrows'. stretch: the part of the route
 // they lie on (nearStretch); empty when there is none. ahead: the line the arrows lie on, possibly empty, and aheadTo how
-// far along it they reach; they lie from the car's place along it on. car: its origin. spacing: metres along the stretch
-// between neighbours.
+// far along it they reach; they lie from the car's place along it on. car: its origin. within: how near (nearStep).
+// spacing: metres along the stretch between neighbours (nearSpacing).
 //
-// A hint shows nearStep of its distance from the car, and goes as soon as that is 0: hints are never passed, and
-// kArrowFar does not apply to them. They are held against the stretch as the arrows are against their line
-// (holdArrows), except at its ends: one beyond either end by more than kArrowOffRoute is given up alone, at once (the
-// stretch moved on, or the line ahead reached it), as is one beside the line ahead, where the arrows are. With no
-// stretch for kRouteSettle every hint is given up. New ones are laid while no far tail waits, kNearPlaceMax a tick and
-// kNearMost in all at most: with none out, first at the stretch's point nearest the car; then, in the same tick too, a
-// spacing before the first and after the last, on the stretch, where they would show and not beside the line ahead; so
-// the list stays in route order.
+// A hint shows nearStep of its distance from the car (less while it fades in: inStep), and goes as soon as that step of
+// its distance is 0: hints are never passed, and kArrowFar does not apply to them. They are held against the stretch as
+// the arrows are against their line (holdArrows), except at its ends: one beyond either end by more than kArrowOffRoute
+// is given up alone, at once (the stretch moved on, or the line ahead reached it), as is one beside the line ahead,
+// where the arrows are. With no stretch for kRouteSettle every hint is given up. New ones are laid while no far tail
+// waits, kNearPlaceMax a tick and kNearMost in all at most: with none out, first at the stretch's point nearest the
+// car; then, in the same tick too, a spacing before the first and after the last, on the stretch, where they would show
+// and not beside the line ahead; so the list stays in route order.
 template <class Props>
-NearTick stepNear(ArrowRun& run, const RouteLine& stretch, const RouteLine& ahead, double aheadTo, V3 car, float spacing,
-                  double now, Props& props) {
+NearTick stepNear(ArrowRun& run, const RouteLine& stretch, const RouteLine& ahead, double aheadTo, V3 car, float within,
+                  float spacing, double now, Props& props) {
     NearTick r{};
     const double dt = stepGap(run, now);
-    auto shown = [&](const PlacedArrow& a) { return nearStep(flatDist(a.pos, car)); };
+    auto shown = [&](const PlacedArrow& a) { return nearStep(flatDist(a.pos, car), within); };
     // A leaving hint never shows more than it did: the step of its distance rises as the car comes nearer.
     r.hidden = fadeLeaving(run, now, [&](const PlacedArrow& a) { return std::min(a.step, shown(a)); }, props);
-    // Every hint shows the step of its distance; done last, after placing, so that a new hint shows its step from the
-    // tick it is laid in.
+    // Every hint shows the step of its distance, or less while it fades in (inStep); done last, after placing, so that
+    // a new hint shows its step from the tick it is laid in.
     std::vector<PlacedArrow>& hints = run.arrows;
     auto show = [&] {
         for (PlacedArrow& a : hints) {
-            const int step = shown(a);
+            const int step = std::min(shown(a), inStep(now - a.laid));
             if (step != a.step) props.fade(a.prop, step);
             a.step = step;
         }
@@ -1435,11 +1630,11 @@ NearTick stepNear(ArrowRun& run, const RouteLine& stretch, const RouteLine& ahea
     }
     hints.erase(hints.begin() + std::ptrdiff_t(n), hints.end());
     if (stretch.pts.size() < 2) {
-        r.gaveUp = lineGone(run, now);
+        r.gaveUp = lineGone(run, false, now);
         show();
         return r;
     }
-    r.gaveUp = holdArrows(run, stretch, project(stretch, car).along, kSlideAtOnce, 0.0, spacing, dt, now,
+    r.gaveUp = holdArrows(run, stretch, project(stretch, car).along, kSlideAtOnce, 0.0, spacing, dt, false, now,
                           [](const LineSpot& s) { return s.off <= kArrowOffRoute ? AtEnd::Stay : AtEnd::GiveUp; }, props).gaveUp;
     // Beside the line ahead: the arrows have reached it.
     const double aheadFrom = ahead.pts.size() >= 2 ? project(ahead, car).along : 0.0;
@@ -1460,13 +1655,15 @@ NearTick stepNear(ArrowRun& run, const RouteLine& stretch, const RouteLine& ahea
         auto lay = [&](double at, bool front) {
             if (r.starved || r.placed >= kNearPlaceMax || int(hints.size()) >= kNearMost || at < 0 || at > len) return;
             const LinePoint p = pointAlong(stretch, at);
-            if (nearStep(flatDist(p.pos, car)) < 1 || besideAhead(ahead, aheadFrom, aheadTo, p.pos)) return;
+            if (nearStep(flatDist(p.pos, car), within) < 1 || besideAhead(ahead, aheadFrom, aheadTo, p.pos)) return;
             int prop = -1;
             if (!props.place(p, &prop)) {
                 r.starved = true;
                 return;
             }
-            hints.insert(front ? hints.begin() : hints.end(), PlacedArrow{p.pos, p.dir, prop, kFadeSteps, false, 0.0, 0.0});
+            PlacedArrow& a = *hints.insert(front ? hints.begin() : hints.end(),
+                                           PlacedArrow{p.pos, p.dir, prop, kFadeSteps, false, 0.0, 0.0});
+            a.laid = now;
             ++r.placed;
         };
         if (hints.empty()) lay(std::min(std::max(project(stretch, car).along, 0.0), len), false);
@@ -1629,28 +1826,28 @@ inline ChevronPose chevronPose(V3 p, V3 dir, Ground g, float size, float tiltDeg
 // Our chevron kind's colours are 12 colour names of the game's colour table, each in one of three places: the base, the
 // light, and the flash, what a new chevron shows as it is made. A preset is a name for each place; the game looks a name
 // up each time it uses it, so the colours follow its colour-blind settings. Read from the game's table (the colours in
-// its variant 0). But for the race's own, a preset's flash has its light's colour (Route's under a second name of it),
-// so that a new chevron lights up in its colour rather than flashing white. One preset may use a name in two places, so
-// what a place held before is known by its place, not by its value.
+// its variant 0). But for the race's own, a preset's flash has its light's colour (Route Blue's under a second name of
+// it), so that a new chevron lights up in its colour rather than flashing white. One preset may use a name in two
+// places, so what a place held before is known by its place, not by its value.
 enum IconPlace { kPlaceBase, kPlaceLight, kPlaceFlash, kIconPlaces };
 struct IconPreset {
     const char* label;            // the Colour row's
     uint32_t names[kIconPlaces];  // by place
 };
 inline const IconPreset kIconPresets[] = {
-    {"Route", {0x2799C363, 0xEC43F4EE, 0x9F9CF4D7}},      // 34/232/205, the minimap route's; 38/247/219; the light's again
-    {"White", {0x067FA8F3, 0x067FA8F3, 0x067FA8F3}},      // 255/255/255
-    {"Yellow", {0x95D04BEA, 0xD41CAB1D, 0xD41CAB1D}},     // 255/229/0; 255/236/61
-    {"Orange", {0x598C0DF7, 0x18343FD7, 0x18343FD7}},     // 255/138/0; 254/179/93
-    {"Red", {0x780B9EBB, 0xD85DC4C1, 0xD85DC4C1}},        // 228/42/32; 230/110/110
-    {"Pink", {0xD19F3DF6, 0x06F77286, 0x06F77286}},       // 255/85/164; 253/138/180
-    {"Purple", {0x50EEBE42, 0x0CDCE4D3, 0x0CDCE4D3}},     // 170/93/212; 198/160/247
-    {"Blue", {0x2601BEE4, 0x618870FF, 0x618870FF}},       // 42/126/252; 94/193/255
-    {"Green", {0xFD7C0139, 0x1D1F793F, 0x1D1F793F}},      // 52/199/89; 122/221/149
-    {"Race pink", {0x291B1928, 0x561646E4, 0x7B587834}},  // the game's own: 255/116/166; 253/138/180; 250/219/244
+    {"Route Blue", {0x2799C363, 0xEC43F4EE, 0x9F9CF4D7}},  // 34/232/205, the minimap route's; 38/247/219; the light's
+    {"White", {0x067FA8F3, 0x067FA8F3, 0x067FA8F3}},       // 255/255/255
+    {"Yellow", {0x95D04BEA, 0xD41CAB1D, 0xD41CAB1D}},      // 255/229/0; 255/236/61
+    {"Orange", {0x598C0DF7, 0x18343FD7, 0x18343FD7}},      // 255/138/0; 254/179/93
+    {"Red", {0x780B9EBB, 0xD85DC4C1, 0xD85DC4C1}},         // 228/42/32; 230/110/110
+    {"Pink", {0xD19F3DF6, 0x06F77286, 0x06F77286}},        // 255/85/164; 253/138/180
+    {"Purple", {0x50EEBE42, 0x0CDCE4D3, 0x0CDCE4D3}},      // 170/93/212; 198/160/247
+    {"Blue", {0x2601BEE4, 0x618870FF, 0x618870FF}},        // 42/126/252; 94/193/255
+    {"Green", {0xFD7C0139, 0x1D1F793F, 0x1D1F793F}},       // 52/199/89; 122/221/149
+    {"Race Pink", {0x291B1928, 0x561646E4, 0x7B587834}},   // the game's own: 255/116/166; 253/138/180; 250/219/244
 };
 constexpr int kIconPresetCount = int(sizeof kIconPresets / sizeof kIconPresets[0]);
-constexpr int kIconPresetGame = kIconPresetCount - 1;  // Race pink: the names the kind holds as the game made it
+constexpr int kIconPresetGame = kIconPresetCount - 1;  // Race Pink: the names the kind holds as the game made it
 // The place of each of the kind's 12 colour names, in the order the walk collects them (state by state: tracks 5 and 6,
 // key by key, each key's two names): as read from the game, and the same in the race's kind.
 constexpr IconPlace kIconNamePlaces[] = {kPlaceLight, kPlaceBase, kPlaceLight, kPlaceBase, kPlaceBase,  kPlaceFlash,
@@ -1674,31 +1871,162 @@ inline int pulseCount(double t, int i, double step = kPulseStep, double period =
     const double x = t - step * i;
     return x < 0 ? -1 : int(std::floor(x / period));
 }
-constexpr int kPulseWave = 10;  // arrows from one wave front to the next: kPulsePeriod / kPulseStep
+constexpr int kPulseWave = 10;  // the race's arrows from one wave front to the next: kPulsePeriod / kPulseStep
 
-// The route arrows' wave has a clock of its own, which pulseCount is asked with. Constant, the clock is time: the
-// race's wave, which takes kPulseStep from one arrow to the next whatever the car does. The faster the car drives, the
-// slower that wave draws away from it; a car that passes an arrow every kPulseStep keeps up with it, and a faster one
-// overtakes it. Matching the car's speed, the clock also runs on by the time that wave takes to cover what the car
-// moved, so the wave draws away from the car, arrow by arrow, as it does from one standing still; each arrow then
+// The route arrows' wave has the race's kPulseWave arrows from one front to the next with Steady and Follows Speed.
+// With Follows Music, while its beat holds (beatHeld), it has its own: kMusicWaveLength from one front to the next
+// whatever the spacing, musicWave arrows, the nearest whole number of spacings to it and never fewer than the race's.
+constexpr int kMusicWaveLength = 100;  // metres
+constexpr int musicWave(int spacing) { return std::max((2 * kMusicWaveLength + spacing) / (2 * spacing), kPulseWave); }
+// A chevron's place in the wave is kept modulo kPhaseRing, which every wave's arrows divide (the race's, and
+// Follows Music's at every spacing): so a place taken modulo any wave's arrows (wavePulses) runs on unbroken where the
+// ring wraps, and a run's places need not be given anew when the wave's length changes.
+constexpr int kPhaseRing = [] {
+    int ring = kPulseWave;
+    for (int s = kArrowSpacingLeast; s <= kArrowSpacingMost; ++s) ring = std::lcm(ring, musicWave(s));
+    return ring;
+}();
+static_assert([] {
+    for (int s = kArrowSpacingLeast; s <= kArrowSpacingMost; ++s)
+        if (kPhaseRing % musicWave(s) != 0) return false;
+    return kPhaseRing % kPulseWave == 0;
+}(), "every wave's arrows divide the ring of places");
+
+// A chevron whose place in the wave is not known yet (fillPhases).
+constexpr int kNoPhase = -1;
+// The places in the wave (0 to kPhaseRing - 1) of a run laid in route order, phase[0] to phase[n - 1], so that the wave
+// runs along it the way the route runs: each that is kNoPhase takes the place after the one before it, or, before the
+// first that is known, the place before the one after it (modulo kPhaseRing); with none known the first takes place 0.
+// Places that are known are never changed.
+inline void fillPhases(int* phase, int n) {
+    int first = 0;
+    while (first < n && phase[first] == kNoPhase) ++first;
+    if (first == n) {
+        if (n == 0) return;
+        phase[0] = 0;
+        first = 0;
+    }
+    for (int i = first - 1; i >= 0; --i) phase[i] = (phase[i + 1] + kPhaseRing - 1) % kPhaseRing;
+    for (int i = first + 1; i < n; ++i)
+        if (phase[i] == kNoPhase) phase[i] = (phase[i - 1] + 1) % kPhaseRing;
+}
+
+// The time from one arrow's pulse to the next's in a wave of `arrows` from one front to the next (kPulseStep in the
+// race's), and how many pulses an arrow of place `phase` in that wave is due by the wave's clock: pulseCount's, with
+// the place taken modulo the wave's arrows. With kPulseWave arrows that is the race's wave.
+inline double pulseStep(int arrows) { return kPulsePeriod / arrows; }
+inline int wavePulses(double clock, int phase, int arrows) {
+    return pulseCount(clock, phase % arrows, pulseStep(arrows));
+}
+
+// The route arrows' wave has a clock of its own, which wavePulses is asked with, and `step`, the time it takes from
+// one arrow to the next (pulseStep of the wave's arrows). Steady, the clock is time: the race's wave, which takes
+// kPulseStep from one arrow to the next whatever the car does. The faster the car drives, the slower that wave draws
+// away from it; a car that passes an arrow every step keeps up with it, and a faster one overtakes it. Matching the
+// car's speed, the clock also runs on by the time that wave takes to cover what the car moved, a step for each
+// spacing, so the wave draws away from the car, arrow by arrow, as it does from one standing still; each arrow then
 // pulses the more often the faster the car drives. The car's movement is counted flat and whichever way it goes, and as
 // kWaveSpeedMost at most, so that a car the game sets down elsewhere does not send the wave through every arrow at
-// once.
+// once. In time with the music (waveToBeat), the clock is brought to the beat instead, and the wave draws away from the
+// car as it does matching the car's speed.
 constexpr double kWaveSpeedMost = 100.0;  // metres a second
 struct Wave {
     double clock = 0;  // the wave's time
     double when = -1;  // the time of the last step (-1: none yet),
     V3 at{};           // ...and the car then
 };
-inline void waveStep(Wave& w, bool matching, V3 car, double now, double spacing) {
+inline void waveStep(Wave& w, bool matching, V3 car, double now, double spacing, double step = kPulseStep) {
     if (w.when >= 0 && now > w.when) {
         const double dt = now - w.when;
         w.clock += dt;
-        if (matching) w.clock += std::min(flatDist(car, w.at), kWaveSpeedMost * dt) * kPulseStep / spacing;
+        if (matching) w.clock += std::min(flatDist(car, w.at), kWaveSpeedMost * dt) * step / spacing;
     }
     w.when = now;
     w.at = car;
 }
+
+// ---- the wave in time with the music --------------------------------------------------------------------------------
+// The beat of the music that can be heard, as the game gives it.
+struct Beat {
+    bool valid = false;
+    double toNext = 0;  // seconds to the next beat
+    double bpm = 0;     // beats a minute
+    int inBar = 1;      // the beat in the bar, 1 to 4
+};
+constexpr double kBeatBpmLeast = 40, kBeatBpmMost = 220;  // the game gives none above 220
+constexpr double kBeatPeriodLeast = 0.6;  // seconds: a wave's period in time with the music is this long or more
+
+// A beat to go by: the game holds it current, its tempo is within the bounds, the time to the next beat lies from 0 to
+// a beat's length and a tenth more, and its place in the bar is 1 to 4. A value that is not a number fails each test.
+// Everything below takes only a beat that is sound.
+inline bool beatSound(const Beat& b) {
+    if (!b.valid || !(b.bpm >= kBeatBpmLeast && b.bpm <= kBeatBpmMost)) return false;
+    return b.toNext >= 0 && b.toNext <= 1.1 * 60.0 / b.bpm && b.inBar >= 1 && b.inBar <= 4;
+}
+
+// The beats one period of the wave lasts: 1 where a beat lasts kBeatPeriodLeast or more, else 2 where two do, else 4.
+// So the period is 0.6 to 1.5 s at every tempo within the bounds: a wave a beat up to 100 beats a minute, one every
+// second beat up to 200, one a bar above.
+inline int beatsAWave(double bpm) {
+    const double beat = 60.0 / bpm;
+    return beat >= kBeatPeriodLeast ? 1 : 2 * beat >= kBeatPeriodLeast ? 2 : 4;
+}
+
+// The share of the wave's period that has passed: 0 as a beat that starts a period falls, rising to 1. A period starts
+// on every beatsAWave-th beat of the bar from its first: with 2 on beats 1 and 3, with 4 on beat 1. The share of the
+// beat that has passed is held to [0, 1): a time to the next beat longer than a beat counts as the beat's start, and
+// one of 0 as just before its end, so neither runs into the next beat. Its most is the largest share that still lies
+// below a whole beat once the beats before it in the bar (3 at most) are added: a share any nearer 1 rounds up to the
+// next beat in that sum.
+inline double waveShare(const Beat& b) {
+    const int n = beatsAWave(b.bpm);
+    const double most = std::nextafter(4.0, 0.0) - 3.0;
+    const double done = std::min(std::max(1.0 - b.toNext / (60.0 / b.bpm), 0.0), most);
+    return std::fmod((b.inBar - 1) + done, double(n)) / n;
+}
+
+// The wave's clock brought to `target` (taken modulo kPulsePeriod) without ever running back: the first value at or
+// after `clock` that equals the target modulo the period, when that is half a period ahead or less; else `clock` as it
+// is (the target lies less than half a period behind: the clock waits for it). So at a jump of the target (another
+// song, another first arrow) no arrow pulses twice in half a period, and the clock is in step again within one period.
+inline double clockTo(double clock, double target) {
+    double ahead = std::fmod(target - clock, kPulsePeriod);
+    if (ahead < 0) ahead += kPulsePeriod;
+    return ahead <= kPulsePeriod / 2 ? clock + ahead : clock;
+}
+
+// The wave in time with the music: the clock brought to the beat's share of the period, moved on by `lead` steps, lead
+// being the place in the wave (not whole) that an arrow at the car's front would have. An arrow of place i pulses when
+// the clock passes `step` * i (modulo the period; i taken modulo the wave's arrows, wavePulses), so the place at the
+// car's front pulses as a period starts, and each arrow a step after the one before it, whatever the wave's length. As
+// the car drives, lead grows by one for each spacing covered, which is what matching the car's speed adds to the clock:
+// the wave draws away from the car the same way. The time and the car are kept as waveStep keeps them, so that a
+// waveStep after this runs on from here.
+inline void waveToBeat(Wave& w, const Beat& b, double lead, V3 car, double now, double step = kPulseStep) {
+    w.clock = clockTo(w.clock, (waveShare(b) + lead * step / kPulsePeriod) * kPulsePeriod);
+    w.when = now;
+    w.at = car;
+}
+
+// The beat's short absence: it goes for a second or two whenever the station or the song changes, so Follows Music
+// keeps its own wave until kBeatHold has passed without a sound beat, and only then takes the race's (waveArrows), so
+// that the wave does not change its length and change it back at each. A pause does not run the hold out: `last` is
+// moved on through one as the wave's last step is.
+constexpr double kBeatHold = 8.0;  // seconds
+struct BeatHold { double last = -1; };  // when a sound beat was last had (-1: none)
+// Whether Follows Music's own wave holds at `now`: `music` (the Pulse row in effect is Follows Music) and a sound beat
+// (onBeat) less than kBeatHold before. Any other choice ends the hold at once: Follows Music chosen again starts
+// without one.
+inline bool beatHeld(BeatHold& h, bool music, bool onBeat, double now) {
+    if (!music) {
+        h.last = -1;
+        return false;
+    }
+    if (onBeat) h.last = now;
+    return h.last >= 0 && now - h.last < kBeatHold;
+}
+// The arrows from one wave front to the next: Follows Music's own while its beat holds, else the race's.
+inline int waveArrows(bool held, int spacing) { return held ? musicWave(spacing) : kPulseWave; }
 
 // ---- game memory: the regions found readable ------------------------------------------------------------------------
 // The plugin asks the system once whether a region of the game's memory can be read, and keeps the answer: a read that

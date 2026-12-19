@@ -15,10 +15,14 @@
 // that names it is the notice.
 
 // ---- the menu's layout ----------------------------------------------------------------------------------------------
-// Fractions of the window (x across, y down), as ViceHook draws; no window size is asked for. One block, to be judged
-// in the game. The panel's place and width are Kerosene's own menu's defaults, known to fit players' screens.
-constexpr float kPanelLeft = 0.030f, kPanelTop = 0.070f, kPanelWidth = 0.250f;
+// Fractions of the window (x across, y down), as ViceHook draws; the window's size in pixels is asked for only to draw
+// the sync mark on whole pixels. One block, to be judged in the game. The panel's place and width are Kerosene's own
+// menu's defaults, known to fit players' screens, the width with the sync column added: the column at the right end of
+// an arrow tab's rows where a synced row shows its mark.
+constexpr float kSyncGutter = 0.022f;
+constexpr float kPanelLeft = 0.030f, kPanelTop = 0.070f, kPanelWidth = 0.250f + kSyncGutter;
 constexpr float kPadX = 0.012f;                             // inside the panel, left and right
+constexpr float kSyncColumn = kPanelLeft + kPanelWidth - kPadX - kSyncGutter;  // where the values end
 constexpr float kTitleH = 0.040f, kTitleText = 0.022f;      // the title bar, and its text's height
 constexpr float kRowH = 0.028f, kRowText = 0.018f;          // a row, and its text's height
 constexpr float kHeaderH = 0.022f, kSmallText = 0.0135f;    // a header line, and the headers' and the State's text
@@ -39,7 +43,12 @@ constexpr float kTabShares[solo::kTabs] = {0.30f, 0.28f, 0.21f, 0.21f};
 // Segoe UI, the overlay's font: drawText's y is the top of the text box, and a capital letter's middle lies this many
 // text heights below it (Kerosene's th::CapCentre). Text is centred on its line by it.
 constexpr float kCapCentre = 0.74f;
-// Colours, 0xRRGGBBAA. Route's own colour is the title bar's, a switch's "On" and the selected row's bar.
+// The mark a synced row shows (solo::syncMark, drawMark), from the row's text's height: as high as a capital letter of
+// it, and that far after the value in the sync column. Full in Route's colour on the selected row, a little quieter on
+// the others: kMarkQuiet is their alpha.
+constexpr float kMarkCap = 0.72f, kMarkOffset = 0.30f;
+constexpr uint32_t kMarkQuiet = 0xBFu;
+// Colours, 0xRRGGBBAA. Route Blue's own colour is the title bar's, a switch's "On" and the selected row's bar.
 constexpr uint32_t kPanelColour = 0x10141AE6u, kTextColour = 0xECEFF1FFu, kDimColour = 0x9AA3ABFFu;
 constexpr uint32_t kRouteColour = 0x22E8CDFFu, kTitleTextColour = 0x0B1F1CFFu;
 constexpr uint32_t kSelectedFill = 0x22E8CD33u, kRuleColour = 0xFFFFFF1Fu, kTabButtonFill = 0xFFFFFF24u;
@@ -99,6 +108,21 @@ unsigned g_padHeld = 0;     // the eight buttons down in this frame (PadButton b
 bool g_padLast = false;     // the open menu's last press was the pad's: the menu names its buttons
 int g_padKind = 0;          // getPadKind's answer at that press; 0 where this ViceHook has no getPadKind
 bool g_padSaid = false;     // the log has said in this load that a pad's press reached the menu
+// The game's window's inner size in pixels, for the sync mark: 1920 by 1080 until Windows has given one. It is asked
+// for when the menu opens and every kWindowAskEvery while it is open (windowAsk), never while it is closed. The three
+// calls that ask are looked up in user32.dll at the start and not linked, so that the plugin imports nothing more: all
+// three kept, or none, and then the size stays the default.
+constexpr int kWindowDefaultW = 1920, kWindowDefaultH = 1080;
+constexpr int kWindowLeastW = 320, kWindowLeastH = 200;  // a client rectangle smaller than this is not taken
+constexpr double kWindowAskEvery = 1.0;                  // seconds
+using ForegroundFn = HWND(WINAPI*)();
+using WindowProcessFn = DWORD(WINAPI*)(HWND, LPDWORD);
+using ClientRectFn = BOOL(WINAPI*)(HWND, LPRECT);
+ForegroundFn g_foreground = nullptr;
+WindowProcessFn g_windowProcess = nullptr;
+ClientRectFn g_clientRect = nullptr;
+int g_windowW = kWindowDefaultW, g_windowH = kWindowDefaultH;
+double g_windowAskedAt = 0;
 // The notice to players who also run Kerosene: whether Kerosene.asi lies beside RouteArrows.asi (looked for once, at
 // the start), what the start decided (solo::noclipNotice), and the ini's Kerosene Notice Shown, which the file is
 // written with.
@@ -250,13 +274,13 @@ IniFile readIni(solo::Ini* ini) {
     return IniFile::Read;
 }
 
-// RouteArrows.ini written anew from the menu's positions, the key as read and the notice's setting: to
+// RouteArrows.ini written anew from the menu's positions and synced rows, the key as read and the notice's setting: to
 // RouteArrows.ini.tmp in the same folder, then moved over the old file, so that a reader finds the old file or the new
 // one, never half of one. A step that fails after the temporary file was made deletes it again, so that nothing is left
 // beside the .asi. C runtime and kernel file calls only, so that DllMain may run it at an unload. One log line either
 // way, naming the step that failed.
 bool writeIni() {
-    const std::string text = solo::formatIni(g_menu.pos, g_keyWanted, g_noticeShown);
+    const std::string text = solo::formatIni(g_menu.pos, g_menu.synced, g_keyWanted, g_noticeShown);
     wchar_t ini[kPathMost], temp[kPathMost];
     const char* step = "open";
     DWORD error = ERROR_PATH_NOT_FOUND;
@@ -323,6 +347,42 @@ unsigned padNow(bool* seen) {
 // Button b of the PadButton bits.
 bool padBit(unsigned buttons, int b) { return ((buttons >> b) & 1u) != 0; }
 
+// ---- the window's size ----------------------------------------------------------------------------------------------
+// GetForegroundWindow, GetWindowThreadProcessId and GetClientRect looked up in user32.dll, at the start: all three
+// kept, or none, and then a line in the log.
+void windowLookUp() {
+    const HMODULE user = GetModuleHandleW(L"user32.dll");
+    const FARPROC foreground = user ? GetProcAddress(user, "GetForegroundWindow") : nullptr;
+    const FARPROC process = user ? GetProcAddress(user, "GetWindowThreadProcessId") : nullptr;
+    const FARPROC client = user ? GetProcAddress(user, "GetClientRect") : nullptr;
+    if (!foreground || !process || !client) {
+        plog("menu: the window's size cannot be asked for: the sync mark is drawn as for %d x %d", kWindowDefaultW,
+             kWindowDefaultH);
+        return;
+    }
+    g_foreground = reinterpret_cast<ForegroundFn>(reinterpret_cast<void*>(foreground));
+    g_windowProcess = reinterpret_cast<WindowProcessFn>(reinterpret_cast<void*>(process));
+    g_clientRect = reinterpret_cast<ClientRectFn>(reinterpret_cast<void*>(client));
+}
+
+// The window's size asked of Windows now: taken when the window in front is this process's and its client rectangle is
+// at least kWindowLeastW by kWindowLeastH, with a line in the log when it differs from the size kept; otherwise the
+// last size stays.
+void windowAsk(double now) {
+    g_windowAskedAt = now;
+    if (!g_foreground) return;
+    const HWND front = g_foreground();
+    DWORD process = 0;
+    RECT r{};
+    if (!front || !g_windowProcess(front, &process) || process != GetCurrentProcessId() || !g_clientRect(front, &r))
+        return;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < kWindowLeastW || h < kWindowLeastH || (w == g_windowW && h == g_windowH)) return;
+    g_windowW = w;
+    g_windowH = h;
+    plog("menu: the window is %d x %d pixels", w, h);
+}
+
 // ---- from a row to the plugin ---------------------------------------------------------------------------------------
 // A kind's row's position handed to its setter. The menu keeps the positions; g_sets is the plugin's copy, written only
 // through the setters. A kind that is none changes nothing.
@@ -339,9 +399,13 @@ void applyRow(int kind, int row, int pos) {
     case solo::kRowDistance: onDistance(kind, int(value)); break;
     case solo::kRowSpacing: onSpacing(kind, int(value)); break;
     case solo::kRowLane: onLane(kind, pos); break;
-    case solo::kRowHints: onSetting(s.hints, pos != 0); break;
+    case solo::kRowHints:
+        onSetting(s.hintsWithin, int(value), probe::kNearWithinLeast, probe::kNearWithinMost);
+        break;
     case solo::kRowVehicleOnly: onSetting(s.vehicleOnly, pos != 0); break;
-    case solo::kRowFadeStopped: onSetting(s.fadeStopped, pos != 0); break;
+    case solo::kRowFadeStopped:
+        onSetting(s.stoppedAfter, int(value), probe::kIdleAfterLeast, probe::kIdleAfterMost);
+        break;
     }
 }
 
@@ -359,9 +423,9 @@ bool rowHolds(int kind, int row, int pos) {
     case solo::kRowDistance: return s.reach == int(value);
     case solo::kRowSpacing: return s.spacing == int(value);
     case solo::kRowLane: return s.lane == pos;
-    case solo::kRowHints: return s.hints == (pos != 0);
+    case solo::kRowHints: return s.hintsWithin == int(value);
     case solo::kRowVehicleOnly: return s.vehicleOnly == (pos != 0);
-    case solo::kRowFadeStopped: return s.fadeStopped == (pos != 0);
+    case solo::kRowFadeStopped: return s.stoppedAfter == int(value);
     }
     return false;
 }
@@ -428,10 +492,47 @@ void drawTabLine(float top, int shown, const solo::MenuNames& names) {
     drawRect(kPanelLeft, top + kTabH - kRuleH, kPanelWidth, kRuleH, kRuleColour);
 }
 
-// A row of the arrow tab of that kind: its label at the left and the kind's value at the right edge. A switch shows On
-// in Route's colour or Off dim; the selected row has the fill and the bar, and a list's or a number's value there is
-// shown as "< value >".
-void drawRow(int kind, int row, float top, bool selected) {
+// A fraction of the window's width or height in pixels, to the nearest whole pixel (v is never negative here).
+int nearestPixel(double v) { return int(v + 0.5); }
+
+// The sync mark as this frame draws it, in pixels of the window's size as last asked: the mark (solo::syncMark), as
+// high as a capital letter of a row's text and as wide as the sync column leaves after kMarkOffset of that text's
+// height, and its left edge, that far into the column.
+struct MarkPlace {
+    solo::SyncMark mark;
+    int left;
+};
+MarkPlace markPlace() {
+    const double w = g_windowW, h = g_windowH;
+    const int cap = nearestPixel(double(kMarkCap) * kRowText * h);
+    const int offset = nearestPixel(double(kMarkOffset) * kRowText * h);
+    const int left = nearestPixel(double(kSyncColumn) * w);
+    const int right = nearestPixel((double(kSyncColumn) + kSyncGutter) * w);
+    return {solo::syncMark(cap, right - left - offset), left + offset};
+}
+
+// The sync mark (place) on the row whose top is top: its top at the row's top pixel and half of what the row's height
+// in pixels leaves over, rounded down; each rectangle handed to drawRect in fractions of the window. Full Route's
+// colour on the selected row, kMarkQuiet's alpha on the others. No mark: nothing.
+void drawMark(const MarkPlace& place, float top, bool selected) {
+    const solo::SyncMark& m = place.mark;
+    if (!m.h) return;
+    const float w = float(g_windowW), h = float(g_windowH);
+    const int rowTop = nearestPixel(double(top) * h), rowBottom = nearestPixel((double(top) + kRowH) * h);
+    const int y = rowTop + (rowBottom - rowTop - m.h) / 2;  // never negative: the mark is lower than the row
+    const uint32_t colour = selected ? kRouteColour : (kRouteColour & ~0xFFu) | kMarkQuiet;
+    for (int i = 0; i < m.count; ++i) {
+        const solo::MarkRect& r = m.rects[i];
+        drawRect(float(place.left + r.x) / w, float(y + r.y) / h, float(r.w) / w, float(r.h) / h, colour);
+    }
+}
+
+// A row of the arrow tab of that kind: its label at the left and the kind's value right-aligned at the sync column, the
+// last kSyncGutter of the row before the panel's inner edge, in which a synced row shows its mark (drawMark) and any
+// other row nothing; so the values stand on one line whether their rows are synced or not. A switch shows On in Route's
+// colour or Off dim; the selected row has the fill and the bar, and a list's or a number's value there is shown as
+// "< value >". A number with an Off shows as a number, and its Off dim, as a switch's, unless selected.
+void drawRow(int kind, int row, float top, bool selected, const MarkPlace& mark) {
     const float y = textY(top, kRowH, kRowText);
     const int pos = g_menu.pos[kind][row];
     if (selected) drawSelection(top);
@@ -445,18 +546,23 @@ void drawRow(int kind, int row, float top, bool selected) {
     } else if (selected) {
         snprintf(shown, sizeof shown, "< %s >", value);
         text = shown;
+    } else if (solo::kRows[row].kind == solo::kNumberOff && solo::rowPosition(row, pos) == 0) {
+        colour = kDimColour;
     }
-    drawText(text, kPanelLeft + kPanelWidth - kPadX, y, kRowText, colour, kAlignRight);
+    drawText(text, kSyncColumn, y, kRowText, colour, kAlignRight);
+    if (g_menu.synced[row]) drawMark(mark, top, selected);
 }
 
-// An arrow tab's body: the rows in the menu's order with their header lines, with that kind's values.
+// An arrow tab's body: the rows in the menu's order with their header lines, with that kind's values. The sync mark is
+// worked out once for all the rows.
 void drawRows(int kind, float top) {
+    const MarkPlace mark = markPlace();
     for (int r = 0; r < solo::kRowCount; ++r) {
         if (const char* header = headerBefore(r)) {
             drawHeader(header, top);
             top += kHeaderH;
         }
-        drawRow(kind, r, top, r == g_menu.cursor);
+        drawRow(kind, r, top, r == g_menu.cursor, mark);
         top += kRowH;
     }
 }
@@ -489,12 +595,14 @@ void drawAbout(float top) {
 
 // The open menu, drawn in this frame: the panel, the title bar, the tab line, the body of the tab shown (a tab out of
 // range counts as the first), the State text (stateText), and the footer, which names the keys or the buttons of the
-// input used last, or says how to answer while the menu asks for its new key (solo::menuNames).
+// input used last and what Enter does to the selected row, or says how to answer while the menu asks for its new key
+// (solo::menuNames).
 void drawMenu() {
     const float left = kPanelLeft + kPadX;
     const int tab = g_menu.tab >= 0 && g_menu.tab < solo::kTabs ? g_menu.tab : 0;
+    const bool synced = g_menu.cursor >= 0 && g_menu.cursor < solo::kRowCount && g_menu.synced[g_menu.cursor];
     const solo::MenuNames names =
-        solo::menuNames(solo::inputUsed(g_padLast, g_padKind), tab == solo::kTabAbout, g_menu.asking);
+        solo::menuNames(solo::inputUsed(g_padLast, g_padKind), tab == solo::kTabAbout, g_menu.asking, synced);
     float y = kPanelTop;
     drawRect(kPanelLeft, y, kPanelWidth, panelHeight(), kPanelColour);
     drawRect(kPanelLeft, y, kPanelWidth, kTitleH, kRouteColour);
@@ -522,9 +630,21 @@ void drawMenu() {
 }
 
 // ---- one frame ------------------------------------------------------------------------------------------------------
-// A kind's row's position changed in the menu: the plugin takes it at once, and the ini is due to be written.
-void rowChanged(int kind, int row, double now) {
-    applyRow(kind, row, g_menu.pos[kind][row]);
+// A step of the menu changed a row: the plugin takes it at once, and the ini is due to be written. The row's position
+// goes to the setter of the tab's kind, or with all to every kind's, the tab's kind's first; a sync switched off
+// changes no position. A sync switched gets a line in the log.
+void rowChanged(const solo::MenuChange& c, double now) {
+    if (c.all || !c.sync) applyRow(c.kind, c.row, g_menu.pos[c.kind][c.row]);
+    for (int k = 0; k < solo::kRouteKinds && c.all; ++k)
+        if (k != c.kind) applyRow(k, c.row, g_menu.pos[k][c.row]);
+    const char* const label = solo::kRows[c.row].label;
+    if (c.sync && g_menu.synced[c.row]) {
+        char shown[56];
+        solo::shownText(c.row, g_menu.pos[c.kind][c.row], shown, sizeof shown);
+        plog("route arrows: %s is synced: all three kinds of route have %s", label, shown);
+    } else if (c.sync) {
+        plog("route arrows: %s is no longer synced", label);
+    }
     g_unsaved = true;
     g_changedAt = now;
 }
@@ -579,6 +699,7 @@ void keysPiece() {
         g_padWatch = solo::PadWatch{};
         g_padLast = false;
         plog("menu opened");
+        windowAsk(now);
         return;
     }
     const unsigned pad = solo::padPresses(g_padWatch, seen, g_padHeld);
@@ -614,11 +735,11 @@ void keysPiece() {
         if (!solo::holdStep(g_holds[i], nav[i] || padBit(pad, b), g_keyDown[kNavKeys[i]] || padBit(g_padHeld, b), now))
             continue;
         const solo::MenuChange c = solo::menuStep(g_menu, kNavSteps[i]);
-        if (c.row >= 0) rowChanged(c.kind, c.row, now);
+        if (c.row >= 0) rowChanged(c, now);
     }
     if (!enter && !padBit(pad, solo::kPadA)) return;
     const solo::MenuChange c = solo::menuStep(g_menu, solo::kNavEnter);
-    if (c.row >= 0) rowChanged(c.kind, c.row, now);
+    if (c.row >= 0) rowChanged(c, now);
 }
 
 // Tick: onTick. Then, once per load, the corner message: the guards failed, or, when the game first holds our chevron
@@ -650,10 +771,12 @@ void tickPiece() {
     g_changedAt = nowSec();
 }
 
-// Menu: drawn while open; the keyboard and the pad's menu buttons kept from the game while it is open, and after it
-// closed while solo::lingerStep says so; a change written when solo::saveDue says so.
+// Menu: drawn while open, the window's size asked again every kWindowAskEvery; the keyboard and the pad's menu buttons
+// kept from the game while it is open, and after it closed while solo::lingerStep says so; a change written when
+// solo::saveDue says so.
 void menuPiece() {
     const double now = nowSec();
+    if (g_menu.open && now - g_windowAskedAt >= kWindowAskEvery) windowAsk(now);
     if (g_menu.open) drawMenu();
     const bool closerDown = g_linger.key == solo::kKeyPadB ? padBit(g_padHeld, solo::kPadB) : g_keyDown[g_linger.key];
     if (g_menu.open || solo::lingerStep(g_linger, closerDown, now))
@@ -662,21 +785,28 @@ void menuPiece() {
 }
 
 // ---- start and stop -------------------------------------------------------------------------------------------------
-// The start, in the script's first frame: every setting its default and nothing out; the log beside RouteArrows.asi;
-// the ini, each kind's rows handed their values in the kinds' and the rows' order and checked; the menu key; the pad;
-// the notice. A fault in here stops the plugin at once (soloFaultStop): a half-made start is not ticked.
+// The start, in the script's first frame: every setting its default, nothing out and the window's size not yet given;
+// the log beside RouteArrows.asi; the ini, its synced rows taken by the menu (where it is not there or cannot be read,
+// the defaults with the rows a first install syncs, solo::defaultIni), the file written anew when it is not there or
+// names of an earlier version were read in it, each kind's rows handed their values in the kinds' and the rows' order
+// and checked; the menu key; the pad; the calls that ask for the window's size; the notice. A fault in here stops the
+// plugin at once (soloFaultStop): a half-made start is not ticked.
 void soloStart() {
     resetState();
+    g_windowW = kWindowDefaultW;
+    g_windowH = kWindowDefaultH;
+    g_windowAskedAt = 0;
     g_soloDirKnown = asiFolder(g_soloDir, kPathMost);
     if (g_soloDirKnown) g_log = openLogIn(g_soloDir);
     programName(g_program, kProgramMost);
-    plog("Route Arrows %s on ViceHook %06X; program %s", kVersion, getHookVersion(), g_program);
+    plog("Route Arrows %s (build %s) on ViceHook %06X; program %s", kVersion, kBuildStamp, getHookVersion(), g_program);
 
-    solo::Ini ini{};
-    solo::defaultPositions(ini.pos);
+    solo::Ini ini = solo::defaultIni();
     const IniFile found = readIni(&ini);
     static_assert(sizeof g_menu.pos == sizeof ini.pos, "the menu keeps every kind's positions as the ini reads them");
+    static_assert(sizeof g_menu.synced == sizeof ini.synced, "the menu keeps the synced rows as the ini reads them");
     std::memcpy(g_menu.pos, ini.pos, sizeof g_menu.pos);
+    std::memcpy(g_menu.synced, ini.synced, sizeof g_menu.synced);
     g_keyWanted = ini.menuKey;
     g_noticeShown = ini.noticeShown;
     wchar_t path[kPathMost];
@@ -686,7 +816,10 @@ void soloStart() {
     else if (found == IniFile::Missing) plog("settings %s: not there, written with the defaults", where);
     else plog("settings %s: could not be read, the defaults are used", where);
     for (const std::string& note : ini.notes) plog("RouteArrows.ini: %s", note.c_str());
-    if (found == IniFile::Missing) saveNow(true);
+    if (std::count(std::begin(ini.synced), std::end(ini.synced), true))
+        plog("settings synced for all three kinds of route: %s", solo::syncedText(ini.synced).c_str());
+    if (ini.renamed) plog("settings: names of an earlier version were read; the file is written with the present ones");
+    if (found == IniFile::Missing || ini.renamed) saveNow(true);
 
     for (int k = 0; k < solo::kRouteKinds; ++k)
         for (int r = 0; r < solo::kRowCount; ++r) applyRow(k, r, g_menu.pos[k][r]);
@@ -710,6 +843,7 @@ void soloStart() {
     plog("controller: %s", g_padState ? "asked through ViceHook each frame the menu is open"
                                       : "through ViceHook's key handler (this ViceHook has no getPadState or no "
                                         "gameInView)");
+    windowLookUp();
 
     g_keroseneBeside = keroseneBeside();
     g_notice = solo::noclipNotice(g_keroseneBeside, g_menuKey, g_noticeShown, found != IniFile::Unreadable);
