@@ -39,6 +39,55 @@ inline const char* const kLaneLabels[kLaneChoices] = {"Lead Me Back", "Quick Shi
 // (probe::waveToBeat), and as Follows Speed while there is none.
 enum PulseChoice { kPulseOff, kPulseSteady, kPulseSpeed, kPulseMusic, kPulseChoices };
 inline const char* const kPulseLabels[kPulseChoices] = {"Off", "Steady", "Follows Speed", "Follows Music"};
+// The Style row's choices (local, not upstream): the arrows as the game draws them, or a line made of them, each
+// stretched along the route to reach the next and narrowed to the Line Width row's width (probe::lineScale).
+enum StyleChoice { kStyleArrows, kStyleLine, kStyleChoices };
+inline const char* const kStyleLabels[kStyleChoices] = {"Arrows", "Line"};
+// The Beat Colours row's choices: with a beat, the colour steps through kBeatColourOrder at each of the wave's periods
+// (one to four beats, probe::beatsAWave) or at each bar's first beat. Off keeps the Colour row's colour. Sweep (on the
+// music heard): at each onset the next colour runs out from the car with its swell, and the whole line takes it once
+// the swell has passed its far end.
+// Wave (local, only on the music heard): at each onset the next colour runs out from the car along the route and each
+// piece it comes to keeps it, so a wave of colour goes up the line at each beat.
+enum BeatColourChoice { kBeatColoursOff, kBeatColoursWave, kBeatColoursBar, kBeatColoursSweep, kBeatColoursRoll, kBeatColourChoices };
+inline const char* const kBeatColourLabels[kBeatColourChoices] = {"Off", "Every Wave", "Every Bar", "Sweep", "Wave"};
+// The Opacity row (after SpysyWeeb/route-arrows PR #4): percent of the arrows' full strength. The game multiplies what
+// shows of each chevron by its strength, which fades set as the step's share of full brightness and this row scales.
+constexpr int kOpacityLeast = 10, kOpacityMost = 100, kOpacityStep = 10;
+inline float opacityShare(int percent) { return float(std::min(std::max(percent, 0), 100)) / 100.f; }
+// The presets round the colour wheel (probe::kIconPresets' places): Red, Orange, Yellow, Green, Route Blue, Blue,
+// Purple, Pink. White and Race Pink are left out.
+inline const int kBeatColourOrder[] = {4, 3, 2, 8, 0, 7, 6, 5};
+// The colour after `current` in kBeatColourOrder; from a colour not in it, the first.
+inline int nextBeatColour(int current) {
+    const int n = int(sizeof kBeatColourOrder / sizeof kBeatColourOrder[0]);
+    for (int i = 0; i < n; ++i)
+        if (kBeatColourOrder[i] == current) return kBeatColourOrder[(i + 1) % n];
+    return kBeatColourOrder[0];
+}
+// On the music heard, the colour an onset turns the arrows to, from the music's tone as it sounded (probe::Onset: 0
+// dark, 1 bright) and its strength. kBeatColourOrder runs from warm to cool, so the tone has a home colour along it:
+// dark (bass, a quiet verse) Red and Orange, bright (hi-hats, a full chorus) Blue, Purple and Pink. A colour holds
+// while the tone stays within a quarter step beyond its share; else it goes one step towards the home colour (so a
+// change in the music runs through the colours between). At home, an accent (strength kColourAccent or more) steps to
+// the neighbour on the side the tone leans to, and the next onset in that range keeps it. From a colour not in the
+// order (the Colour row's, the game's own), straight to the home colour.
+constexpr float kColourAccent = 0.85f;
+inline int musicBeatColour(int current, float tone, float strength) {
+    const int n = int(sizeof kBeatColourOrder / sizeof kBeatColourOrder[0]);
+    const float t = std::min(std::max(tone, 0.f), 1.f);
+    const int home = std::min(int(t * n), n - 1);
+    int at = -1;
+    for (int i = 0; i < n; ++i)
+        if (kBeatColourOrder[i] == current) at = i;
+    if (at < 0) return kBeatColourOrder[home];
+    if (t >= (at - 0.25f) / n && t <= (at + 1.25f) / n) {
+        if (strength < kColourAccent) return current;
+        const int side = t >= (at + 0.5f) / n ? 1 : -1;
+        return kBeatColourOrder[std::min(std::max(at + side, 0), n - 1)];
+    }
+    return kBeatColourOrder[at + (home > at ? 1 : -1)];
+}
 
 // One kind's values: the rows', kept between sessions in RouteArrows.ini. Each row's setter stores its value (the
 // start hands it the ini's) and marks what the tick has to do about it; nothing else writes them but resetState, at
@@ -55,9 +104,17 @@ struct Settings {
     int hintsWithin = probe::kNearWithinDefault;  // Route Preview: metres (0: off)
     bool vehicleOnly = true;                      // Only In A Vehicle
     int stoppedAfter = probe::kIdleAfterDefault;  // Fade When Stopped: seconds (0: off)
+    int style = kStyleArrows;                     // Style: a StyleChoice
+    float lineWidth = float(probe::kLineWidthDefault);  // Line Width: metres
+    int beatColours = kBeatColoursOff;            // Beat Colours: a BeatColourChoice
+    int swell = probe::kLineSwellDefault;         // Swell: percent the pulse widens the Line by (0: not at all)
+    int sensitivity = probe::kEarSensitivityDefault;  // Sensitivity: percent; how readily the music's onsets are heard
+    int opacity = kOpacityMost;                   // Opacity: percent of full strength
 };
 // The rows' steps: what one press changes.
 constexpr float kSizeStep = 0.5f;
+constexpr double kLineWidthStep = 0.05;
+constexpr int kSwellStep = 50, kSensitivityStep = 25;
 constexpr int kReachStep = 10, kSpacingStep = 1, kTiltStep = 5, kHintsStep = 10, kStoppedStep = 2;
 
 // ---- the rows -----------------------------------------------------------------------------------------------------------
@@ -68,9 +125,10 @@ constexpr int kReachStep = 10, kSpacingStep = 1, kTiltStep = 5, kHintsStep = 10,
 // thing. Every range, step, choice and default in the table comes from the arrows' own constants (probe_core.h), the
 // steps above and Settings, never typed again.
 enum RowId { kRowArrows, kRowColour, kRowSize, kRowTilt, kRowPulse, kRowDistance, kRowSpacing, kRowLane, kRowHints,
-             kRowVehicleOnly, kRowFadeStopped, kRowCount };
+             kRowVehicleOnly, kRowFadeStopped, kRowStyle, kRowOpacity, kRowLineWidth, kRowSwell, kRowSensitivity,
+             kRowBeatColours, kRowCount };
 enum RowKind { kSwitch, kList, kNumber, kNumberOff };
-enum Section { kSecTop, kSecLook, kSecWhere, kSecWhen };
+enum Section { kSecTop, kSecLook, kSecWhere, kSecWhen, kSecLine };
 struct Row {
     const char* label;   // the menu's label and the ini's key
     RowKind kind;
@@ -129,6 +187,24 @@ inline const Row kRows[kRowCount] = {
      positionOfOn(Settings{}.stoppedAfter, probe::kIdleAfterLeast, kStoppedStep), probe::kIdleAfterLeast,
      kStoppedStep, 0, " s",
      "Fades the arrows out when you have stood still for this many seconds: Off, or 2 to 30 in steps of 2."},
+    {"Style", kList, kSecLine, kStyleChoices, Settings{}.style, 0, 1, 0, "",
+     "Arrows, or one Line along the route made of stretched, narrow arrows."},
+    {"Opacity", kNumber, kSecLine, positionsIn(kOpacityLeast, kOpacityMost, kOpacityStep),
+     positionOf(Settings{}.opacity, kOpacityLeast, kOpacityStep), kOpacityLeast, kOpacityStep, 0, " %",
+     "How strongly the arrows or the Line show, in percent: 10 to 100 in steps of 10."},
+    {"Line Width", kNumber, kSecLine, positionsIn(probe::kLineWidthLeast, probe::kLineWidthMost, kLineWidthStep),
+     positionOf(Settings{}.lineWidth, probe::kLineWidthLeast, kLineWidthStep), probe::kLineWidthLeast, kLineWidthStep, 2,
+     " m", "How wide the Line is, in metres: 0.05 to 0.60 in steps of 0.05. Its pulse widens it."},
+    {"Swell", kNumber, kSecLine, positionsIn(0, probe::kLineSwellMost, kSwellStep),
+     positionOf(Settings{}.swell, 0, kSwellStep), 0, kSwellStep, 0, " %",
+     "How much the Line's pulse widens it, in percent of its width: 0 to 10000 in steps of 50."},
+    {"Sensitivity", kNumber, kSecLine,
+     positionsIn(probe::kEarSensitivityLeast, probe::kEarSensitivityMost, kSensitivityStep),
+     positionOf(Settings{}.sensitivity, probe::kEarSensitivityLeast, kSensitivityStep), probe::kEarSensitivityLeast,
+     kSensitivityStep, 0, " %",
+     "With Follows Music, how readily a beat in the music heard swells the Line: 25 to 200 in steps of 25."},
+    {"Beat Colours", kList, kSecLine, kBeatColourChoices, Settings{}.beatColours, 0, 1, 0, "",
+     "With music, the colour follows its tone: Off, Every Wave, Every Bar, Sweep or Wave (it runs out and stays)."},
 };
 
 // Names the file held before these: still read (any case), never written. A row's old name is read as its present
@@ -172,6 +248,8 @@ inline const char* optionLabel(int row, int pos) {
     case kRowColour: return probe::kIconPresets[pos].label;
     case kRowPulse: return kPulseLabels[pos];
     case kRowLane: return kLaneLabels[pos];
+    case kRowStyle: return kStyleLabels[pos];
+    case kRowBeatColours: return kBeatColourLabels[pos];
     default: return kRows[row].kind == kSwitch ? kSwitchLabels[pos] : "";
     }
 }
@@ -328,12 +406,13 @@ inline void defaultSynced(bool synced[kRowCount]) {
 // and each row that differs has the effect the player's own change of it would have: another size or spacing lays the
 // arrows again, another tilt poses them anew, another colour sets the chevron kind; the other rows are read from the
 // next tick on. Marks: what such a change has to mark for the tick.
-struct Marks { bool layAgain = false, poseAgain = false, colour = false; };
+struct Marks { bool layAgain = false, poseAgain = false, colour = false, opacity = false; };
 inline Marks marksBetween(const Settings& was, const Settings& now) {
     Marks m;
-    m.layAgain = was.size != now.size || was.spacing != now.spacing;
-    m.poseAgain = was.tilt != now.tilt;
-    m.colour = was.colour != now.colour;
+    m.layAgain = was.size != now.size || was.spacing != now.spacing || was.style != now.style;
+    m.poseAgain = was.tilt != now.tilt || was.lineWidth != now.lineWidth || was.swell != now.swell;
+    m.colour = was.colour != now.colour || was.beatColours != now.beatColours;
+    m.opacity = was.opacity != now.opacity;
     return m;
 }
 

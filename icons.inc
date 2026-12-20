@@ -293,9 +293,11 @@ const char* kindDefinition(uint32_t kind, uintptr_t* def) {
 // The addresses in one kind that the route arrows change, in every state of its one part: both colour names of every
 // key of the colour tracks (names), and the first value of every key of the kick track (kicks). Returns what is not as
 // it was read on 2026-12-14, or null.
-const char* kindSpots(uint32_t kind, std::vector<uintptr_t>* names, std::vector<uintptr_t>* kicks) {
+const char* kindSpots(uint32_t kind, std::vector<uintptr_t>* names, std::vector<uintptr_t>* kicks,
+                      std::vector<uint32_t>* nameStates = nullptr) {
     names->clear();
     kicks->clear();
+    if (nameStates) nameStates->clear();
     uintptr_t def = 0, parts = 0, part = 0, states = 0;
     uint16_t stateCount = 0;
     uint32_t partCount = 0;
@@ -307,7 +309,9 @@ const char* kindSpots(uint32_t kind, std::vector<uintptr_t>* names, std::vector<
         return "its states are not readable";
     for (uint16_t s = 0; s < stateCount; ++s) {
         uintptr_t tracks = 0;
+        uint32_t stateName = 0;
         if (!readVal(states + s * kIconStateEntry + kIconStateTracks, &tracks) || !tracks) return "a state's tracks are not readable";
+        if (nameStates && !readVal(states + s * kIconStateEntry, &stateName)) return "a state's name is not readable";
         // Track t's keys and their count, unless the count is out of bounds or the keys are not there.
         auto keysOf = [tracks](uintptr_t t, uintptr_t* keys, uint32_t* count) {
             const uintptr_t track = tracks + t * kIconTrack;
@@ -323,6 +327,7 @@ const char* kindSpots(uint32_t kind, std::vector<uintptr_t>* names, std::vector<
             for (uint32_t k = 0; k < keyCount; ++k) {
                 names->push_back(keys + k * kIconKey + kIconKeyNameA);
                 names->push_back(keys + k * kIconKey + kIconKeyNameB);
+                if (nameStates) nameStates->insert(nameStates->end(), 2, stateName);
             }
         }
     }
@@ -346,15 +351,20 @@ bool writeGameDword(uintptr_t addr, uint32_t value) {
 // kind: nothing is changed unless every name is one the game or a preset has for its place (or what 0.6.0 and 0.6.1 put
 // at the flash's place; whatever an earlier run left, after a fault or a change of preset, is among these), every kick
 // is the game's or ours, none of them is the race's kind's too, and, for a preset, its three colours are all in the
-// table. Returns whether all 14 now hold what was asked.
-bool setChevronKind(const probe::IconPreset* preset) {
+// table. Returns whether all 14 now hold what was asked. quiet (Beat Colours, local): no line about the preset's
+// colours, which would come at every beat. pulsed (Beat Colours' Wave, local): the names of the pulse state
+// (kIconPulse) take this preset's instead, so that a chevron shows one colour in that state and another in the others.
+bool setChevronKind(const probe::IconPreset* preset, bool quiet = false, const probe::IconPreset* pulsed = nullptr) {
     char what[48];
     if (preset) snprintf(what, sizeof what, "set to %s", preset->label);
     else snprintf(what, sizeof what, "put back");
     const probe::IconPreset& to = preset ? *preset : probe::kIconPresets[probe::kIconPresetGame];
     std::vector<uintptr_t> spots, kicks, race, raceKicks;
+    std::vector<uint32_t> spotStates;
     uint32_t held[kIconKindSpots] = {}, want[kIconKindSpots] = {};
-    const char* why = kindSpots(kIconChevronB, &spots, &kicks);
+    const char* why = kindSpots(kIconChevronB, &spots, &kicks, &spotStates);
+    if (!why && pulsed && std::find(spotStates.begin(), spotStates.end(), kIconPulse) == spotStates.end())
+        why = "it has no pulse state";
     if (!why && spots.size() != kIconNameSpots) why = "it has not 12 colour names";
     if (!why && kicks.size() != kIconKickSpots) why = "it has not 2 kicks";
     spots.insert(spots.end(), kicks.begin(), kicks.end());  // the names, then the kicks
@@ -366,7 +376,7 @@ bool setChevronKind(const probe::IconPreset* preset) {
         } else {
             const probe::IconPlace place = probe::kIconNamePlaces[i];
             if (!read || !probe::nameKnown(held[i], place)) why = "a colour name is neither the game's nor a preset's for its place";
-            want[i] = to.names[place];
+            want[i] = (pulsed && preset && spotStates[i] == kIconPulse ? *pulsed : to).names[place];
         }
     }
     if (why) {
@@ -392,6 +402,7 @@ bool setChevronKind(const probe::IconPreset* preset) {
                  what);
             return false;
         }
+        if (!quiet)
         plog("route arrows: the colours of %s in variant %u: base %u/%u/%u, light %u/%u/%u, flash %u/%u/%u", to.label, table.variant,
              c[0] & 0xFF, (c[0] >> 8) & 0xFF, (c[0] >> 16) & 0xFF, c[1] & 0xFF, (c[1] >> 8) & 0xFF, (c[1] >> 16) & 0xFF,
              c[2] & 0xFF, (c[2] >> 8) & 0xFF, (c[2] >> 16) & 0xFF);
@@ -409,7 +420,7 @@ bool setChevronKind(const probe::IconPreset* preset) {
              what, (unsigned long long)spots[i], changed);
         return false;
     }
-    plog("route arrows: our chevron kind's colour names and kicks %s: %d of %d changed", what, changed, int(kIconKindSpots));
+    if (!quiet) plog("route arrows: our chevron kind's colour names and kicks %s: %d of %d changed", what, changed, int(kIconKindSpots));
     return true;
 }
 

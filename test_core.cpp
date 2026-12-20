@@ -5739,13 +5739,255 @@ static void checkSoloRows() {
           !std::strcmp(tabName(kTabs), ""));
 
     const char* const page[] = {"Show Arrows", "Colour", "Size", "Tilt", "Pulse", "Draw Distance", "Spacing",
-                                "Lane Changes", "Route Preview", "Only In A Vehicle", "Fade When Stopped"};
+                                "Lane Changes", "Route Preview", "Only In A Vehicle", "Fade When Stopped",
+                                "Style", "Opacity", "Line Width", "Swell", "Sensitivity", "Beat Colours"};
     const Section sections[] = {kSecTop,   kSecLook,  kSecLook,  kSecLook, kSecLook, kSecWhere,
-                                kSecWhere, kSecWhere, kSecWhere, kSecWhen, kSecWhen};
+                                kSecWhere, kSecWhere, kSecWhere, kSecWhen, kSecWhen,
+                                kSecLine,  kSecLine,  kSecLine,  kSecLine, kSecLine, kSecLine};
     const RowKind kinds[] = {kSwitch, kList,  kNumber,    kNumber, kList,     kNumber,
-                             kNumber, kList,  kNumberOff, kSwitch, kNumberOff};
-    CHECK(kRowCount == 11 && sizeof page / sizeof page[0] == 11 && sizeof sections / sizeof sections[0] == 11 &&
-          sizeof kinds / sizeof kinds[0] == 11);
+                             kNumber, kList,  kNumberOff, kSwitch, kNumberOff,
+                             kList,   kNumber, kNumber,   kNumber, kNumber,   kList};
+    CHECK(kRowCount == 17 && sizeof page / sizeof page[0] == 17 && sizeof sections / sizeof sections[0] == 17 &&
+          sizeof kinds / sizeof kinds[0] == 17);
+    CHECK(shownOf(kRowOpacity, kRows[kRowOpacity].def) == "100 %" && shownOf(kRowOpacity, 0) == "10 %");
+    CHECK(opacityShare(100) == 1.f && std::fabs(opacityShare(40) - 0.4f) < 1e-6f && opacityShare(150) == 1.f);
+    {
+        Settings a, b;
+        b.opacity = 50;
+        CHECK(marksBetween(a, b).opacity && !marksBetween(a, b).layAgain && !marksBetween(a, b).colour);
+    }
+    // The Line rows (local): their defaults, values and labels.
+    CHECK(valueOf(kRowStyle, kRows[kRowStyle].def) == "Arrows" && valueOf(kRowStyle, 1) == "Line");
+    CHECK(shownOf(kRowSensitivity, kRows[kRowSensitivity].def) == "100 %" && shownOf(kRowSensitivity, 0) == "25 %" &&
+          shownOf(kRowSensitivity, kRows[kRowSensitivity].count - 1) == "200 %");
+    CHECK(shownOf(kRowLineWidth, kRows[kRowLineWidth].def) == "0.15 m" && shownOf(kRowLineWidth, 0) == "0.05 m" &&
+          shownOf(kRowLineWidth, kRows[kRowLineWidth].count - 1) == "0.60 m");
+    CHECK(shownOf(kRowSwell, kRows[kRowSwell].def) == "150 %" && shownOf(kRowSwell, 0) == "0 %" &&
+          shownOf(kRowSwell, kRows[kRowSwell].count - 1) == "10000 %");
+    CHECK(valueOf(kRowBeatColours, kRows[kRowBeatColours].def) == "Off" && valueOf(kRowBeatColours, 2) == "Every Bar" &&
+          valueOf(kRowBeatColours, 3) == "Sweep" && valueOf(kRowBeatColours, 4) == "Wave");
+    {
+        Settings a, b;
+        b.style = kStyleLine;
+        CHECK(marksBetween(a, b).layAgain && !marksBetween(a, b).colour);
+        b = a;
+        b.lineWidth = 0.4f;
+        CHECK(marksBetween(a, b).poseAgain && !marksBetween(a, b).layAgain);
+        b = a;
+        b.beatColours = kBeatColoursWave;
+        CHECK(marksBetween(a, b).colour);
+        // Round the wheel from every colour in it back to itself; Route Blue to Blue; White starts at Red.
+        const int n = int(sizeof kBeatColourOrder / sizeof kBeatColourOrder[0]);
+        for (int c : kBeatColourOrder) {
+            int at = c;
+            for (int k = 0; k < n; ++k) at = nextBeatColour(at);
+            CHECK(at == c && nextBeatColour(c) != c);
+        }
+        CHECK(nextBeatColour(0) == 7 && nextBeatColour(1) == 4 && nextBeatColour(probe::kIconPresetGame) == 4);
+    }
+    {
+        // Arrows are not scaled; a line piece is as long and as wide as asked, at any size.
+        const probe::LineScale none = probe::lineScale(false, 2.f, 5.f, 0.25f, 2.f);
+        CHECK(none.along == 1.f && none.across == 1.f);
+        for (float size : {1.f, 2.f, 5.f})
+            for (float length : {3.f, 5.5f, 10.f}) {
+                const probe::LineScale s = probe::lineScale(true, size, length, 0.25f, 1.f);
+                CHECK(std::fabs(s.along * 2 * probe::kChevronHalfLong * size - length) < 1e-4f);
+                CHECK(std::fabs(s.across * probe::kChevronWide * size - 0.25f) < 1e-5f);
+                CHECK(std::fabs(probe::lineScale(true, size, length, 0.25f, 2.f).across - 2 * s.across) < 1e-5f);
+            }
+        // A piece's solid stretch (from its notch's apex to its point) along the chord to the next arrow: centred on
+        // the chord and kChordCover of it long, so that it reaches half of the rest into each neighbour.
+        auto solid = [](const probe::LinePiece& p, double* from, double* to, probe::V3 o, probe::V3 d) {
+            const double mid = (double(p.at.x) - o.x) * d.x + (double(p.at.y) - o.y) * d.y;
+            *from = mid - p.length / 2 + probe::kChevronNotch * p.length;
+            *to = mid + p.length / 2;
+        };
+        const probe::V3 o{100.f, 200.f, 10.f}, east{1.f, 0.f, 0.f}, north{0.f, 1.f, 0.f};
+        for (int spacing : {3, 5, 10}) {
+            const probe::V3 q{o.x + float(spacing), o.y, 12.f};
+            const probe::LinePiece p = probe::linePiece(o, north, &q, spacing);  // its own direction does not count
+            CHECK(std::fabs(p.dir.x - 1.f) < 1e-6f && std::fabs(p.dir.y) < 1e-6f && p.dir.z == 0.f);
+            CHECK(std::fabs(p.at.y - o.y) < 1e-4f && std::fabs(p.at.z - 11.f) < 1e-5f);
+            double from = 0, to = 0;
+            solid(p, &from, &to, o, east);
+            const double over = (probe::kChordCover - 1) * spacing / 2;
+            CHECK(std::fabs(from + over) < 1e-3 && std::fabs(to - spacing - over) < 1e-3);
+        }
+        {
+            // A right-angled bend: the piece before it ends at the corner, the one after starts there, and neither runs
+            // on past it by more than its share of kChordCover (twice the spacing's half once, laid along its own way).
+            const int spacing = 3;
+            const probe::V3 a{o.x, o.y, o.z}, corner{o.x + 3.f, o.y, o.z}, b{o.x + 3.f, o.y + 3.f, o.z};
+            const probe::LinePiece in = probe::linePiece(a, east, &corner, spacing),
+                                   out = probe::linePiece(corner, east, &b, spacing);
+            double from = 0, to = 0;
+            solid(in, &from, &to, a, east);
+            CHECK(to - 3.0 <= (probe::kChordCover - 1) * spacing / 2 + 1e-3);
+            solid(out, &from, &to, corner, north);
+            CHECK(from >= -(probe::kChordCover - 1) * spacing / 2 - 1e-3 && std::fabs(out.dir.y - 1.f) < 1e-6f);
+        }
+        {
+            // No next arrow, one too far (a gap in the run) or on top of it: a spacing on along its own direction.
+            const probe::V3 far{o.x + 20.f, o.y, o.z}, same{o.x + 0.1f, o.y, o.z};
+            for (const probe::V3* q : {static_cast<const probe::V3*>(nullptr), &far, &same}) {
+                const probe::LinePiece p = probe::linePiece(o, north, q, 5);
+                CHECK(std::fabs(p.dir.y - 1.f) < 1e-6f && std::fabs(p.length - probe::pieceLength(5)) < 1e-5f);
+                CHECK(std::fabs(p.at.x - o.x) < 1e-4f && p.at.z == o.z);
+            }
+        }
+        // The swell: full as a piece's pulse comes, back to 1 after kLineSwellShare of the period, none at 0 %.
+        const int arrows = 10, phase = 3;
+        const double at = probe::pulseStep(arrows) * phase;
+        CHECK(std::fabs(probe::lineSwell(at, phase, arrows, 150) - 2.5f) < 1e-4f);
+        CHECK(std::fabs(probe::lineSwell(at + 5 * probe::kPulsePeriod, phase + arrows, arrows, 200) - 3.f) < 1e-4f);
+        const float half = probe::lineSwell(at + probe::kLineSwellShare * probe::kPulsePeriod / 2, phase, arrows, 100);
+        CHECK(half > 1.2f && half < 1.3f);
+        CHECK(probe::lineSwell(at + probe::kLineSwellShare * probe::kPulsePeriod + 1e-6, phase, arrows, 400) == 1.f);
+        CHECK(probe::lineSwell(at - 0.01, phase, arrows, 150) == 1.f);
+        CHECK(probe::lineSwell(at, phase, arrows, 0) == 1.f && probe::lineSwell(at, probe::kNoPhase, arrows, 150) == 1.f);
+    }
+    {
+        // The music heard: a kick (60 Hz, falling off over 0.1 s) every 0.5 s from 1 s on, over a hi-hat-like 6 kHz
+        // tone and a steady quiet 80 Hz hum. Each kick is an onset within 20 ms of its start, nothing else is, and at
+        // every sensitivity the same; with the kicks no louder than the hum, none at 25 %.
+        const double rate = 48000, pi = 3.14159265358979323846;
+        auto run = [&](double kickGain, int sensitivity, std::vector<double>* at) {
+            probe::Ear e;
+            probe::earStart(e, rate);
+            std::vector<float> x(size_t(rate * 5.2));
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double t = i / rate;
+                double v = 0.05 * std::sin(2 * pi * 6000 * t) + 0.05 * std::sin(2 * pi * 80 * t);
+                if (t >= 1.0) {
+                    const double k = std::fmod(t - 1.0, 0.5);
+                    v += kickGain * std::exp(-k / 0.1) * std::sin(2 * pi * 60 * k);
+                }
+                x[i] = float(v);
+            }
+            for (size_t i = 0; i < x.size(); i += 480)  // fed in 10 ms packets, as the loopback gives them
+                probe::earFeed(e, x.data() + i, std::min<size_t>(480, x.size() - i), 100.0 + i / rate, sensitivity);
+            for (unsigned k = e.count > probe::kEarOnsets ? e.count - probe::kEarOnsets : 0; k < e.count; ++k)
+                at->push_back(e.onsets[k % probe::kEarOnsets].at - 100.0);
+            return e.count;
+        };
+        for (int sensitivity : {50, 100, 200}) {
+            std::vector<double> at;
+            const unsigned n = run(0.8, sensitivity, &at);
+            // The hum's start is heard once, in the first 0.1 s; then the nine kicks from 1.0 to 5.0 s.
+            CHECK(n == 10 && at.size() == 10);
+            if (at.size() == 10) {
+                CHECK(at[0] < 0.1);
+                for (int k = 0; k < 9; ++k) CHECK(at[k + 1] >= 1.0 + 0.5 * k && at[k + 1] < 1.0 + 0.5 * k + 0.02);
+            }
+        }
+        std::vector<double> quiet;
+        CHECK(run(0.02, 25, &quiet) == 1);
+        {
+            // The tone: kicks every 0.5 s for 45 s, over loud hi-hats for the first 15 s, a bass line for the next 15
+            // and hi-hats again for the last 15. Once the range has both, the onsets in the bass part are dark and
+            // those in the last part bright; each in 0 to 1.
+            probe::Ear t;
+            probe::earStart(t, rate);
+            std::vector<float> x(size_t(rate * 45));
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double s = i / rate, k = std::fmod(s, 0.5);
+                double v = 0.6 * std::exp(-k / 0.1) * std::sin(2 * pi * 60 * k);
+                v += s >= 15 && s < 30 ? 0.3 * std::sin(2 * pi * 110 * s)
+                                       : 0.3 * std::sin(2 * pi * 7000 * s) + 0.2 * std::sin(2 * pi * 4100 * s);
+                x[i] = float(v);
+            }
+            std::vector<probe::Onset> seen;
+            for (size_t i = 0; i < x.size(); i += 480) {
+                const unsigned was = t.count;
+                probe::earFeed(t, x.data() + i, std::min<size_t>(480, x.size() - i), i / rate, 100);
+                for (unsigned k = was; k < t.count; ++k) seen.push_back(t.onsets[k % probe::kEarOnsets]);
+            }
+            float darkMost = 0, brightLeast = 1;
+            for (const probe::Onset& o : seen) {
+                CHECK(o.tone >= 0.f && o.tone <= 1.f);
+                if (o.at > 18 && o.at < 30) darkMost = std::max(darkMost, o.tone);
+                if (o.at > 33) brightLeast = std::min(brightLeast, o.tone);
+            }
+            CHECK(seen.size() > 70);
+            CHECK(darkMost < 0.3f && brightLeast > 0.7f);
+            // The colours they give, from Route Blue (the middle of the order): the bass part walks one step an onset
+            // to the warm end and holds there, the hi-hat part after it to the cool end.
+            int c = solo::kBeatColourOrder[4], steps = 0;
+            for (const probe::Onset& o : seen) {
+                if (o.at <= 15 || o.at >= 30) continue;
+                const int was = c;
+                c = solo::musicBeatColour(c, o.tone, 0.5f);
+                steps += c != was;
+            }
+            CHECK((c == solo::kBeatColourOrder[0] || c == solo::kBeatColourOrder[1]) && steps >= 3);
+            steps = 0;
+            for (const probe::Onset& o : seen) {
+                if (o.at <= 30) continue;
+                const int was = c;
+                c = solo::musicBeatColour(c, o.tone, 0.5f);
+                steps += c != was;
+            }
+            CHECK((c == solo::kBeatColourOrder[6] || c == solo::kBeatColourOrder[7]) && steps >= 5);
+        }
+        {
+            // Loudness: kicks every 0.5 s for 12 s, each second one at a little over half the other's amplitude. Every kick is
+            // an onset; the loud ones come out above 1 and the soft ones below, all within kLoudLeast to kLoudMost, and
+            // a loud one's swell is wider than a soft one's.
+            probe::Ear l;
+            probe::earStart(l, rate);
+            std::vector<float> x(size_t(rate * 12));
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double s = i / rate, k = std::fmod(s, 0.5);
+                const double gain = int(s / 0.5) % 2 ? 0.45 : 0.8;
+                x[i] = float(gain * std::exp(-k / 0.1) * std::sin(2 * pi * 60 * k));
+            }
+            for (size_t i = 0; i < x.size(); i += 480)
+                probe::earFeed(l, x.data() + i, std::min<size_t>(480, x.size() - i), i / rate, 100);
+            CHECK(l.count == 24);
+            float loudLeast = 9, softMost = 0;
+            for (unsigned k = l.count - probe::kEarOnsets; k < l.count - 1; ++k) {  // the last one may still be open
+                const probe::Onset& o = l.onsets[k % probe::kEarOnsets];
+                CHECK(o.loud >= probe::kLoudLeast && o.loud <= probe::kLoudMost);
+                if (int(std::lround(o.at / 0.5)) % 2) softMost = std::max(softMost, o.loud);
+                else loudLeast = std::min(loudLeast, o.loud);
+            }
+            CHECK(loudLeast > 1.f && softMost < 1.f);
+            probe::Ear two;
+            two.onsets[0] = {1.0, 1.f, 0.5f, 1.5f};
+            two.onsets[1] = {3.0, 1.f, 0.5f, 0.6f};
+            two.count = 2;
+            CHECK(probe::shockSwell(two, 1.0, 0, 100) > probe::shockSwell(two, 3.0, 0, 100));
+            CHECK(std::fabs(probe::shockSwell(two, 1.0, 0, 100) - 2.5f) < 1e-5f);
+        }
+        {
+            // musicBeatColour on its own: from a colour outside the order, straight home; one step towards home a
+            // turn; at home it holds, and an accent steps to the side the tone leans to; the ends stay in range.
+            const int* o = solo::kBeatColourOrder;
+            CHECK(solo::musicBeatColour(-1, 0.f, 0.5f) == o[0] && solo::musicBeatColour(-1, 1.f, 0.5f) == o[7]);
+            CHECK(solo::musicBeatColour(1, 0.55f, 0.5f) == o[4]);  // White (1) is not in the order: home 4
+            CHECK(solo::musicBeatColour(o[0], 0.9f, 0.5f) == o[1] && solo::musicBeatColour(o[7], 0.1f, 0.5f) == o[6]);
+            CHECK(solo::musicBeatColour(o[3], 0.40f, 0.5f) == o[3] && solo::musicBeatColour(o[3], 0.52f, 0.5f) == o[3]);
+            CHECK(solo::musicBeatColour(o[3], 0.40f, 0.9f) == o[2] && solo::musicBeatColour(o[3], 0.47f, 0.9f) == o[4]);
+            CHECK(solo::musicBeatColour(o[0], 0.01f, 1.f) == o[0] && solo::musicBeatColour(o[7], 0.99f, 1.f) == o[7]);
+        }
+        // A swell from an onset at 1 s: full on a piece at the car at once, 200 m out a second later, gone after
+        // kShockFade; none at 0 %.
+        probe::Ear e;
+        e.onsets[0] = {1.0, 1.f};
+        e.count = 1;
+        // The onset whose swell is on a piece: at the car at 1 s, 200 m out a second later, none before or after it.
+        CHECK(probe::shockReached(e, 1.0, 0) == 1.0 && probe::shockReached(e, 2.0, 200) == 1.0);
+        CHECK(probe::shockReached(e, 1.99, 200) < 0 && probe::shockReached(e, 1.0 + probe::kShockFade, 0) < 0);
+        CHECK(std::fabs(probe::shockSwell(e, 1.0, 0, 1000) - 11.f) < 1e-4f);
+        CHECK(std::fabs(probe::shockSwell(e, 1.0, 0, 150) - 2.5f) < 1e-5f);
+        CHECK(probe::shockSwell(e, 1.5, 200, 150) == 1.f &&
+              std::fabs(probe::shockSwell(e, 1.0 + 200 / probe::kShockSpeed, 200, 100) - 2.f) < 1e-4f);
+        CHECK(probe::shockSwell(e, 1.0 + probe::kShockFade, 0, 150) == 1.f && probe::shockSwell(e, 0.99, 0, 150) == 1.f);
+        CHECK(probe::shockSwell(e, 1.0, 0, 0) == 1.f);
+        const float half = probe::shockSwell(e, 1.0 + probe::kShockFade / 2, 0, 100);
+        CHECK(half > 1.2f && half < 1.3f);
+    }
     for (int r = 0; r < kRowCount; ++r) {
         const Row& row = kRows[r];
         CHECK(!std::strcmp(row.label, page[r]) && row.section == sections[r] && row.kind == kinds[r]);
@@ -6114,7 +6356,7 @@ static const char kIniDefaults[] =
     "on a row):\r\n"
     "; their names with commas between, or None.\r\n"
     "Synced Settings = Size, Tilt, Pulse, Draw Distance, Spacing, Lane Changes, Route Preview, Only In A Vehicle, "
-    "Fade When Stopped\r\n"
+    "Fade When Stopped, Style, Opacity, Line Width, Swell, Sensitivity, Beat Colours\r\n"
     "\r\n"
     "; Each kind of route has its own arrows: the route to your waypoint, a mission's route and a race's.\r\n"
     "; The three sections below hold the same settings, one set for each.\r\n"
@@ -6147,6 +6389,19 @@ static const char kIniDefaults[] =
     "; Fades the arrows out when you have stood still for this many seconds: Off, or 2 to 30 in steps of 2.\r\n"
     "Fade When Stopped = 10\r\n"
     "\r\n"
+    "; Arrows, or one Line along the route made of stretched, narrow arrows.\r\n"
+    "Style = Arrows\r\n"
+    "; How strongly the arrows or the Line show, in percent: 10 to 100 in steps of 10.\r\n"
+    "Opacity = 100\r\n"
+    "; How wide the Line is, in metres: 0.05 to 0.60 in steps of 0.05. Its pulse widens it.\r\n"
+    "Line Width = 0.15\r\n"
+    "; How much the Line's pulse widens it, in percent of its width: 0 to 10000 in steps of 50.\r\n"
+    "Swell = 150\r\n"
+    "; With Follows Music, how readily a beat in the music heard swells the Line: 25 to 200 in steps of 25.\r\n"
+    "Sensitivity = 100\r\n"
+    "; With music, the colour follows its tone: Off, Every Wave, Every Bar, Sweep or Wave (it runs out and stays).\r\n"
+    "Beat Colours = Off\r\n"
+    "\r\n"
     "[Missions]\r\n"
     "; The same settings as under [Waypoint].\r\n"
     "Show Arrows = On\r\n"
@@ -6160,6 +6415,12 @@ static const char kIniDefaults[] =
     "Route Preview = 60\r\n"
     "Only In A Vehicle = On\r\n"
     "Fade When Stopped = 10\r\n"
+    "Style = Arrows\r\n"
+    "Opacity = 100\r\n"
+    "Line Width = 0.15\r\n"
+    "Swell = 150\r\n"
+    "Sensitivity = 100\r\n"
+    "Beat Colours = Off\r\n"
     "\r\n"
     "[Races]\r\n"
     "; The same settings as under [Waypoint].\r\n"
@@ -6173,7 +6434,13 @@ static const char kIniDefaults[] =
     "Lane Changes = Lead Me Back\r\n"
     "Route Preview = 60\r\n"
     "Only In A Vehicle = On\r\n"
-    "Fade When Stopped = 10\r\n";
+    "Fade When Stopped = 10\r\n"
+    "Style = Arrows\r\n"
+    "Opacity = 100\r\n"
+    "Line Width = 0.15\r\n"
+    "Swell = 150\r\n"
+    "Sensitivity = 100\r\n"
+    "Beat Colours = Off\r\n";
 
 // RouteArrows.ini at its defaults as an earlier build wrote it (DESIGN-091 section 9.1): Menu Key, fifteen rows under
 // no section, and the notice.
@@ -6393,7 +6660,7 @@ static void checkSoloIni() {
         CHECK(w < sw && sw < m && m < sm && sm < r && r < sr && sr != std::string::npos);
     }
 
-    CHECK(kIniSettings == 36);
+    CHECK(kIniSettings == 54);
     auto roundTrip = [](const int pos[][kRowCount], int key, bool notice) {
         const Ini ini = parsed(formatIni(pos, kNoSync, key, notice));
         return samePositions(ini.pos, pos) && ini.menuKey == key && ini.noticeShown == notice &&
@@ -7520,7 +7787,8 @@ static void checkSyncIni() {
         const std::string lines = "; The settings kept the same for all three kinds of route (in the menu: Enter, or "
                                   "A on a controller, on a row):\r\n; their names with commas between, or None.\r\n"
                                   "Synced Settings = Size, Tilt, Pulse, Draw Distance, Spacing, Lane Changes, Route "
-                                  "Preview, Only In A Vehicle, Fade When Stopped\r\n\r\n";
+                                  "Preview, Only In A Vehicle, Fade When Stopped, Style, Opacity, Line Width, Swell, "
+                                  "Sensitivity, Beat Colours\r\n\r\n";
         const size_t at = before.find(lines);
         CHECK(at != std::string::npos);
         if (at != std::string::npos) before.erase(at, lines.size());
@@ -7624,12 +7892,13 @@ static void checkSyncIni() {
 static void checkNames() {
     using namespace solo;
     const char* const rows[] = {"Show Arrows", "Colour", "Size", "Tilt", "Pulse", "Draw Distance", "Spacing",
-                                "Lane Changes", "Route Preview", "Only In A Vehicle", "Fade When Stopped"};
+                                "Lane Changes", "Route Preview", "Only In A Vehicle", "Fade When Stopped",
+                                "Style", "Opacity", "Line Width", "Swell", "Sensitivity", "Beat Colours"};
     const char* const pulse[] = {"Off", "Steady", "Follows Speed", "Follows Music"};
     const char* const lane[] = {"Lead Me Back", "Quick Shift", "Slow Shift"};
     const char* const colour[] = {"Route Blue", "White", "Yellow", "Orange", "Red",
                                   "Pink",       "Purple", "Blue",  "Green",  "Race Pink"};
-    CHECK(kRowCount == 11 && kPulseChoices == 4 && kLaneChoices == 3 && probe::kIconPresetCount == 10);
+    CHECK(kRowCount == 17 && kPulseChoices == 4 && kLaneChoices == 3 && probe::kIconPresetCount == 10);
     for (int r = 0; r < kRowCount; ++r) CHECK(!std::strcmp(kRows[r].label, rows[r]));
     struct List { int row; const char* const* labels; int count; };
     for (const List& l : {List{kRowPulse, pulse, 4}, List{kRowLane, lane, 3}, List{kRowColour, colour, 10}}) {
@@ -7897,7 +8166,9 @@ static void checkOldNames() {
             at = end + 2;
         }
         CHECK(notes.size() == size_t(kRouteKinds) && old.notes == notes);
-        CHECK(samePositions(old.pos, def) && old.found == kIniSettings && old.renamed &&
+        // Six rows are new since that file (Style, Opacity, Line Width, Swell, Sensitivity, Beat Colours): not found
+        // in it.
+        CHECK(samePositions(old.pos, def) && old.found == kIniSettings - kRouteKinds * 6 && old.renamed &&
               old.menuKey == kMenuKeyDefault && !old.noticeShown &&
               std::none_of(std::begin(old.synced), std::end(old.synced), [](bool b) { return b; }));
         for (int k = 0; k < kRouteKinds; ++k) CHECK(old.pos[k][kRowPulse] == kPulseMusic);
@@ -7934,11 +8205,12 @@ static void checkOldNames() {
 // sync, and the next Right changes one kind's alone.
 static void checkSyncDefault() {
     using namespace solo;
-    const int rows[] = {kRowSize, kRowTilt, kRowPulse, kRowDistance, kRowSpacing, kRowLane, kRowHints,
-                        kRowVehicleOnly, kRowFadeStopped};
+    const int rows[] = {kRowSize,        kRowTilt,        kRowPulse, kRowDistance, kRowSpacing,   kRowLane,
+                        kRowHints,       kRowVehicleOnly, kRowFadeStopped, kRowStyle, kRowOpacity, kRowLineWidth,
+                        kRowSwell,       kRowSensitivity, kRowBeatColours};
     bool want[kRowCount] = {};
     for (int r : rows) want[r] = true;
-    CHECK(std::size(rows) == 9 && kRowCount == 11 && !want[kRowArrows] && !want[kRowColour]);
+    CHECK(std::size(rows) == 15 && kRowCount == 17 && !want[kRowArrows] && !want[kRowColour]);
     bool synced[kRowCount];
     for (int r = 0; r < kRowCount; ++r) synced[r] = !want[r];
     defaultSynced(synced);
@@ -7959,7 +8231,8 @@ static void checkSyncDefault() {
           start.notes.empty());
 
     const std::string line = "\r\nSynced Settings = Size, Tilt, Pulse, Draw Distance, Spacing, Lane Changes, Route "
-                             "Preview, Only In A Vehicle, Fade When Stopped\r\n";
+                             "Preview, Only In A Vehicle, Fade When Stopped, Style, Opacity, Line Width, Swell, "
+                             "Sensitivity, Beat Colours\r\n";
     const std::string text = formatIni(start.pos, start.synced, start.menuKey, start.noticeShown);
     const size_t at = text.find(line);
     CHECK(at != std::string::npos && text.find("Synced Settings = ", at + line.size()) == std::string::npos);
