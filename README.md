@@ -129,6 +129,27 @@ and choices had before 0.9.2 is still read, and is written again at once with th
 | Route Preview | Off, or within 20 to 150 m | 60 m |
 | Only In A Vehicle | on, off | on |
 | Fade When Stopped | Off, or after 2 to 30 s | 10 s |
+| Style | Arrows, Line | Arrows |
+| Opacity | 10 to 100 % | 100 % |
+| Line Width | 0.05 to 0.60 m | 0.15 m |
+| Swell | 0 to 10000 % | 150 % |
+| Sensitivity | 25 to 200 % | 100 % |
+| Beat Colours | Off, Every Wave, Every Bar, Sweep, Wave | Off |
+
+**Line.** Style Line draws the route as one thin line instead of chevrons: each arrow is stretched along the chord to
+the next one and narrowed to Line Width, so the pieces meet even in bends. A Spacing of 3 m gives the smoothest
+curves. Opacity sets how strongly the arrows or the Line show.
+
+With Pulse on Follows Music, the Line follows the music you actually hear: the plugin listens to the sound the game
+puts out and finds the onsets (the bass hits) in it. Each onset widens the Line by Swell percent of its width, scaled
+by how loud that hit is against the ones just before it (half to twice as much), and Sensitivity sets how readily a
+hit counts. This runs only while the car's radio is on; with the radio off, or while nothing is heard, the Line
+stays plain, with no swell and no colour change.
+
+**Beat Colours** (with music heard) picks the colour from the music's tone, treble against bass within its recent
+range, instead of a fixed round. Every Wave changes it at each onset, Every Bar once a bar, Sweep runs the new colour
+out from the car until the whole line has it, and Wave runs it out from the car at 400 m/s and lets every piece keep
+the colour it was given, so the colours of the last two beats travel up the line as bands.
 
 **Lane Changes.** Lead Me Back: the first few arrows start in front of you and lead you onto the route, and the rest
 move when the game's route does. Quick Shift: they move when the game's route moves. Slow Shift: they wait until the
@@ -255,6 +276,10 @@ lie level, a little above the route's height.
   game's icon slots, its table of icon types and its colour table. Only while Pulse is Follows Music (the default), it
   reads the beat of the music from the game's memory, and asks the game for its number of radio stations, to check
   that what it reads is the radio's.
+- Only while Pulse is Follows Music and Style is Line or Beat Colours is not Off, and only while the car's radio is on
+  (the game's `_GET_ENTITY_RADIO_IS_ON`), it listens to the default sound output (WASAPI loopback) to find the
+  music's onsets. Nothing is recorded or kept: each packet is mixed to one channel, measured and dropped. Under Wine
+  the loopback is the monitor of the PulseAudio/PipeWire output, so other sound playing there is heard too.
 - It creates, pulses, fades and removes arrows through the game's own icon functions, and moves an arrow by writing its
   position into the icon the game made for it. Those functions and the route sit at fixed addresses, which is why it
   works with one build only. Before it starts it checks the game's build number, and before it calls the game's icon

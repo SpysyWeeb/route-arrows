@@ -1791,6 +1791,61 @@ struct ChevronPose {
     V3 x, y, z;  // where its own x (the way it points), y (its thin side) and z point: unit length, x cross y = z
 };
 
+// ---- the Line style (local, not upstream) -----------------------------------------------------------------------------
+// The game draws a chevron whose transform's axes are longer or shorter than 1 stretched by as much (seen on
+// 2026-12-20). The Line lays the arrows as ever, one a spacing apart, but draws each as a piece from its place to the
+// next arrow's (linePiece): stretched along that chord and narrowed to the line's width; its tilt is 0. A piece laid
+// along its own direction, centred on its place, ran straight on past a bend by up to half its length and crossed the
+// next (screenshot of 2026-12-20, at twice the spacing); along the chord the pieces meet at the arrows' places.
+// A chevron's rear is a notch about a third of its length deep, and its front a point (screenshot of 2026-12-20, at
+// 1.15 of the spacing: thin forked strokes with gaps): only the stretch from the notch's apex to the point is solid
+// across its middle. So a piece is that much longer than its chord and set back by half the notch, so that its solid
+// stretch covers the chord and kChordCover more, half of it into each neighbour.
+constexpr double kLineWidthLeast = 0.05, kLineWidthMost = 0.60, kLineWidthDefault = 0.15;  // metres (doubles: the row steps on them exactly)
+constexpr float kChevronWide = 0.7f;    // the chevron's width at size 1 (README: about 1.4 m at size 2)
+constexpr float kChevronNotch = 1.f / 3.f;  // the rear notch's depth as a share of the chevron's length
+constexpr float kChordCover = 1.1f;     // the solid stretch of a piece as a share of its chord
+constexpr double kChordMost = 2.5;      // spacings: a next arrow further off than this is not joined (a gap in the run)
+constexpr double kChordLeast = 0.2;     // metres: nor one closer than this (no direction to take)
+constexpr int kLineSwellDefault = 150, kLineSwellMost = 10000;  // the Swell row: percent the pulse widens a piece by
+constexpr double kLineSwellShare = 0.35;  // ... over this share of the wave's period after its pulse, easing back
+// A piece's chevron length for a chord of `chord` metres.
+inline float pieceLength(double chord) { return float(chord) * kChordCover / (1.f - kChevronNotch); }
+// The piece the arrow at p (pointing along dir) draws: to the next arrow's place q along the chord between them, or,
+// with no next one (or one not to be joined: kChordMost, kChordLeast), a spacing on along its own direction. Its
+// middle (z: half way between the two places' heights), its direction (flat, unit length) and its chevron's length.
+struct LinePiece {
+    V3 at{}, dir{};
+    float length = -1.f;  // -1: none worked out
+};
+inline LinePiece linePiece(V3 p, V3 dir, const V3* q, int spacing) {
+    V3 to{p.x + dir.x * float(spacing), p.y + dir.y * float(spacing), p.z};
+    double dx = double(to.x) - p.x, dy = double(to.y) - p.y;
+    if (q) {
+        const double qx = double(q->x) - p.x, qy = double(q->y) - p.y, d = std::sqrt(qx * qx + qy * qy);
+        if (d >= kChordLeast && d <= kChordMost * spacing) {
+            to = *q;
+            dx = qx;
+            dy = qy;
+        }
+    }
+    const double chord = std::sqrt(dx * dx + dy * dy);
+    LinePiece r;
+    r.dir = {float(dx / chord), float(dy / chord), 0.f};
+    r.length = pieceLength(chord);
+    const double back = double(kChevronNotch) * r.length / 2;  // the solid stretch's middle lies this far ahead of the chevron's
+    r.at = {float((double(p.x) + to.x) / 2 - r.dir.x * back), float((double(p.y) + to.y) / 2 - r.dir.y * back),
+            float((double(p.z) + to.z) / 2)};
+    return r;
+}
+// What the chevron's x (its length) and z (its width) are multiplied by: 1 and 1 for arrows. length: the piece's
+// (pieceLength); gain: the pulse's width (lineSwell, shockSwell), 1 without one.
+struct LineScale { float along = 1.f, across = 1.f; };
+inline LineScale lineScale(bool line, float size, float length, float width, float gain) {
+    if (!line || !(size > 0.f)) return {};
+    return {length / (2.f * kChevronHalfLong * size), width * gain / (kChevronWide * size)};
+}
+
 // A chevron on the road at p, pointing along dir (flat, unit length), on that ground. The road is taken as the plane
 // through the ground's height under p with its slopes, at most kArrowSlopeMax the way the chevron points and
 // kArrowRollMax across it. Flat (tilt 0), the chevron's x follows the first, its z (its width, to the right) the second,
@@ -1918,6 +1973,16 @@ inline double pulseStep(int arrows) { return kPulsePeriod / arrows; }
 inline int wavePulses(double clock, int phase, int arrows) {
     return pulseCount(clock, phase % arrows, pulseStep(arrows));
 }
+// The Line's width a piece of place `phase` has from the wave as its clock stands: 1 + percent/100 as its pulse comes,
+// easing back to 1 (a square fall) over kLineSwellShare of the period, then 1 until its next pulse. It pulses where
+// wavePulses counts one: at clock step * (phase mod arrows), modulo the period.
+inline float lineSwell(double clock, int phase, int arrows, int percent) {
+    if (phase < 0 || arrows <= 0 || percent <= 0) return 1.f;
+    double since = std::fmod(clock - pulseStep(arrows) * (phase % arrows), kPulsePeriod);
+    if (since < 0) since += kPulsePeriod;
+    const double left = 1.0 - since / (kLineSwellShare * kPulsePeriod);
+    return left > 0 ? float(1.0 + percent / 100.0 * left * left) : 1.f;
+}
 
 // The route arrows' wave has a clock of its own, which wavePulses is asked with, and `step`, the time it takes from
 // one arrow to the next (pulseStep of the wave's arrows). Steady, the clock is time: the race's wave, which takes
@@ -1943,6 +2008,180 @@ inline void waveStep(Wave& w, bool matching, V3 car, double now, double spacing,
     }
     w.when = now;
     w.at = car;
+}
+
+// ---- the music as it sounds (local) -----------------------------------------------------------------------------------
+// The game's beat (Beat, below) is that of the game's own track for the station. A station that plays other music (the
+// Custom Radio plugin's own songs) keeps the beat of the track it stands in for: 121.5 a minute all through two songs of
+// other tempos (log of 2026-12-20). So the Line follows what can be heard instead: the sound the game puts out, taken
+// back (route_probe.cpp: WASAPI loopback of the default output), its bass band, and its onsets: a kick or a bass note
+// that rises well above the last half second's level. Each onset sends a swell out along the line from the car
+// (shockSwell), and Beat Colours steps on onsets.
+struct Biquad {
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    double run(double x) {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+// RBJ's low-pass and high-pass at f Hz, Q 1/sqrt(2), for a rate of `rate` samples a second.
+inline Biquad biquad(double f, double rate, bool high) {
+    const double w = 2.0 * 3.14159265358979323846 * f / rate, c = std::cos(w), alpha = std::sin(w) / std::sqrt(2.0);
+    const double a0 = 1 + alpha, k = high ? (1 + c) / 2 : (1 - c) / 2;
+    Biquad q;
+    q.b0 = k / a0;
+    q.b1 = (high ? -(1 + c) : 1 - c) / a0;
+    q.b2 = k / a0;
+    q.a1 = -2 * c / a0;
+    q.a2 = (1 - alpha) / a0;
+    return q;
+}
+constexpr double kEarLow = 40, kEarHigh = 150;  // Hz: the bass band, where kicks and bass notes are
+constexpr double kEarHop = 0.005;               // seconds of sound per energy reading
+constexpr double kEarFastTau = 0.015, kEarSlowTau = 0.5, kEarPeakTau = 6.0;  // seconds: the three levels' memories
+constexpr double kEarQuietShare = 0.04;         // an onset rises above this share of the loudest of late (peak)
+constexpr double kEarSilence = 1e-7;            // ...and above this mean square at all (full scale is 1)
+constexpr double kEarGap = 0.18;                // seconds: the least time from one onset to the next
+constexpr double kEarRise = 1.1;                // ...and the fast level rises by this factor in its hop: a sound that
+                                                // holds (a tone the slow level has yet to catch up with) is no onset
+constexpr int kEarSensitivityLeast = 25, kEarSensitivityMost = 200, kEarSensitivityDefault = 100;  // percent
+// The fast level over the slow one an onset needs: 1.8 at 100 %, 1.4 at 200 %, 4.2 at 25 %.
+inline double earThreshold(int sensitivity) {
+    return 1.0 + 0.8 * 100.0 / std::max(sensitivity, kEarSensitivityLeast);
+}
+// The music's tone, for Beat Colours on the music heard: how much treble there is against bass (the level above
+// kToneHigh Hz over that below kToneLow Hz, in decades, each smoothed over kToneTau), placed within the range it has
+// spanned of late (each end easing back towards it over kToneRangeTau): 0 the darkest of late, 1 the brightest. With a
+// range under kToneRangeLeast (a steady sound, the start) it is 0.5.
+constexpr double kToneLow = 250, kToneHigh = 2500;  // Hz
+constexpr double kToneTau = 0.75;                   // seconds
+constexpr double kToneRangeTau = 20.0;              // seconds
+constexpr double kToneRangeLeast = 0.3;             // decades
+struct Onset {
+    double at = -1e9;    // when it sounded, on the tick's clock
+    float strength = 0;  // 0.4 to 1: how far it rose above the threshold
+    float tone = 0.5f;   // 0 to 1: the music's tone as it sounded (above)
+    float loud = 1.f;    // kLoudLeast to kLoudMost: how loud its bass hit was against those of late (below)
+};
+// How loud an onset's bass hit is: the bass band's level a kLoudAfter after the onset (the hit's body), against the
+// mean of the hits of late (each new hit weighs kLoudWeight), as amplitudes (the square root of the levels' ratio),
+// within kLoudLeast to kLoudMost. The first hit is 1. A louder kick swells the Line wider, a softer one less.
+constexpr double kLoudAfter = 0.03;              // seconds
+constexpr double kLoudWeight = 0.15;
+constexpr float kLoudLeast = 0.5f, kLoudMost = 2.0f;
+constexpr int kEarOnsets = 16;  // the last onsets kept: more than a swell takes to run out the longest line
+struct Ear {
+    double rate = 0;  // samples a second (0: not started)
+    Biquad high, low;
+    Biquad toneLow, toneHigh;  // the tone's bands: below kToneLow, above kToneHigh
+    int hop = 1, inHop = 0;
+    double sum = 0, fast = 0, slow = 0, peak = 0, before = 0;
+    double lowSum = 0, highSum = 0, lowLevel = 0, highLevel = 0;  // the tone's bands: this hop's sums, their levels
+    double toneLeast = 0, toneMost = 0;                            // the range of the tone's decades of late
+    bool toneSeen = false;                                         // the range holds a reading
+    double loudMean = 0;                                           // the hits' levels of late (0: none yet)
+    double loudPeak = 0;                                           // the level since the latest onset, to kLoudAfter
+    bool loudOpen = false;                                         // the latest onset's level is still being taken
+    double last = -1e9;    // the last onset's time
+    Onset onsets[kEarOnsets];
+    unsigned count = 0;    // onsets since the start (onsets[count % kEarOnsets] is the next written)
+};
+inline void earStart(Ear& e, double rate) {
+    e = Ear{};
+    e.rate = rate;
+    e.high = biquad(kEarLow, rate, true);
+    e.low = biquad(kEarHigh, rate, false);
+    e.toneLow = biquad(kToneLow, rate, false);
+    e.toneHigh = biquad(kToneHigh, rate, true);
+    e.hop = std::max(1, int(std::lround(kEarHop * rate)));
+}
+// The latest onset's loudness, once its level has been taken (Onset::loud).
+inline void earLoudClose(Ear& e) {
+    e.loudOpen = false;
+    Onset& o = e.onsets[(e.count + kEarOnsets - 1) % kEarOnsets];
+    if (!(e.loudPeak > 0)) return;
+    if (!(e.loudMean > 0)) e.loudMean = e.loudPeak;
+    o.loud = float(std::min(std::max(std::sqrt(e.loudPeak / e.loudMean), double(kLoudLeast)), double(kLoudMost)));
+    e.loudMean += kLoudWeight * (e.loudPeak - e.loudMean);
+}
+// n samples (one channel, full scale 1), the first of which sounded at t0; sensitivity: the Sensitivity row's percent.
+inline void earFeed(Ear& e, const float* x, size_t n, double t0, int sensitivity) {
+    if (!(e.rate > 0)) return;
+    const double dt = double(e.hop) / e.rate;
+    const double af = 1 - std::exp(-dt / kEarFastTau), as = 1 - std::exp(-dt / kEarSlowTau);
+    const double ap = std::exp(-dt / kEarPeakTau), threshold = earThreshold(sensitivity);
+    const double atone = 1 - std::exp(-dt / kToneTau), ar = 1 - std::exp(-dt / kToneRangeTau);
+    for (size_t i = 0; i < n; ++i) {
+        const double v = e.low.run(e.high.run(double(x[i])));
+        e.sum += v * v;
+        const double lo = e.toneLow.run(double(x[i])), hi = e.toneHigh.run(double(x[i]));
+        e.lowSum += lo * lo;
+        e.highSum += hi * hi;
+        if (++e.inHop < e.hop) continue;
+        const double energy = e.sum / e.hop, at = t0 + double(i + 1) / e.rate;
+        e.sum = 0;
+        e.inHop = 0;
+        e.lowLevel += atone * (e.lowSum / e.hop - e.lowLevel);
+        e.highLevel += atone * (e.highSum / e.hop - e.highLevel);
+        e.lowSum = e.highSum = 0;
+        float tone = 0.5f;
+        if (e.lowLevel + e.highLevel > kEarSilence) {
+            const double d = std::log10((e.highLevel + kEarSilence) / (e.lowLevel + kEarSilence));
+            if (!e.toneSeen) {
+                e.toneLeast = e.toneMost = d;
+                e.toneSeen = true;
+            }
+            e.toneLeast = std::min(d, e.toneLeast + ar * (d - e.toneLeast));
+            e.toneMost = std::max(d, e.toneMost + ar * (d - e.toneMost));
+            const double range = e.toneMost - e.toneLeast;
+            if (range >= kToneRangeLeast) tone = float((d - e.toneLeast) / range);
+        }
+        e.before = e.fast;
+        e.fast += af * (energy - e.fast);
+        e.peak = std::max(e.fast, e.peak * ap);
+        const double ratio = e.fast / std::max(e.slow, kEarSilence);
+        if (ratio > threshold && e.fast > kEarRise * e.before && e.fast > kEarSilence && e.fast > kEarQuietShare * e.peak &&
+            at - e.last >= kEarGap) {
+            e.last = at;
+            const float strength = float(std::min(1.0, 0.4 + 0.6 * std::log2(ratio / threshold)));
+            if (e.loudOpen) earLoudClose(e);
+            e.onsets[e.count++ % kEarOnsets] = {at, strength, tone, 1.f};
+            e.loudOpen = true;
+            e.loudPeak = e.fast;
+        } else if (e.loudOpen) {
+            e.loudPeak = std::max(e.loudPeak, e.fast);
+            if (at - e.last >= kLoudAfter) earLoudClose(e);
+        }
+        e.slow += as * (e.fast - e.slow);
+    }
+}
+// The Line's width a piece `dist` metres from the car has at `now`: each onset's swell runs out along the line at
+// kShockSpeed and widens a piece by its strength times percent/100 as it comes, easing back (a square fall) over
+// kShockFade; the strongest swell on a piece counts.
+constexpr double kShockSpeed = 200.0;  // metres a second
+constexpr double kShockFade = 0.3;     // seconds
+// The time of the latest onset whose swell has come to a piece `dist` metres from the car by `now` and is not over
+// there (kShockFade), or -1e9: the piece pulses once for each (the wave of light, and Beat Colours' Sweep, go with it).
+inline double shockReached(const Ear& e, double now, double dist) {
+    double t = -1e9;
+    for (const Onset& o : e.onsets) {
+        const double x = now - o.at - dist / kShockSpeed;
+        if (x >= 0 && x < kShockFade && o.at > t) t = o.at;
+    }
+    return t;
+}
+inline float shockSwell(const Ear& e, double now, double dist, int percent) {
+    if (percent <= 0) return 1.f;
+    double g = 0;
+    for (const Onset& o : e.onsets) {
+        const double x = now - o.at - dist / kShockSpeed;
+        if (x < 0 || x >= kShockFade) continue;
+        const double l = 1 - x / kShockFade;
+        g = std::max(g, double(o.strength) * o.loud * l * l);
+    }
+    return float(1.0 + percent / 100.0 * g);
 }
 
 // ---- the wave in time with the music --------------------------------------------------------------------------------

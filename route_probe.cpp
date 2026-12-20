@@ -10,6 +10,11 @@
 #include "probe_core.h"
 #include "solo_core.h"
 
+#include <audioclient.h>  // the music as it sounds (local): WASAPI loopback
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#pragma comment(lib, "ole32.lib")
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -81,6 +86,10 @@ const NativeId kSizeNatives[S_COUNT] = {
 // The number of radio stations, for readBeat's check of the radio object. Out of the guard's table too: without it
 // there is no beat, and the wave runs as Follows Speed.
 const NativeId kStationsNative = {0xAF1FE2180E9DF134ull, "GET_NUM_UNLOCKED_RADIO_STATIONS"};
+// Whether the car's radio plays (entity, checkAudibleOrActive; VISE's AUDIO::_GET_ENTITY_RADIO_IS_ON). The game keeps
+// its stations' beat going with the radio off, and the loopback hears the engine and the street as well, so with the
+// radio off Follows Music has no music. Out of the guard's table too: without it, the radio counts as on.
+const NativeId kRadioOnNative = {0x2D6C7D8A73506B74ull, "_GET_ENTITY_RADIO_IS_ON"};
 
 // ---- state ------------------------------------------------------------------------------------------------------------
 HMODULE g_module = nullptr;
@@ -116,8 +125,31 @@ const Settings& inEffect() { return g_sets[g_routeKind]; }
 // row's.
 int reachNow() { return probe::arrowReach(inEffect().reach, inEffect().spacing); }
 bool g_colourDirty = false;             // the colour in effect changed while the arrows are on: for the tick
+double g_beatShareSeen = 0;             // Beat Colours: the wave's share of its period at the last beat read
+int g_beatBarSeen = 1;                  // ...and the beat in the bar
+constexpr float kSwellWriteAfter = 0.02f;  // the Line's swell: a piece is written again when its width moved this much
+unsigned g_onsetsSeen = 0;              // Beat Colours, with the music as heard: the onsets counted at the last turn
+double g_colourTurnAt = -1e9;           // ...and when the colour last turned
+constexpr double kColourTurnLeast = 0.35;  // seconds: Every Wave turns no faster than this on the music heard
+int g_sweepTo = -1;                     // Beat Colours' Sweep: the colour running out from the car (-1: none)
+double g_sweepEndAt = 0;                // ...and when its swell has passed the far end: the whole line takes it then
+// Beat Colours' Wave (local): the kind shows one preset in its shown state and another in its pulse state (each chevron
+// one or the other by its state). At an onset the state the line is not in takes the next colour, and a front runs out
+// from the car at kColourWaveSpeed putting each piece it comes to in that state, so it keeps the colour; once the front
+// has passed the last piece, the line has settled in that state. A new chevron is put in the settled state.
+struct ColourWave {
+    bool on = false;        // the kind is split as below (else both states show g_kindHolds)
+    int shows[2] = {-1, -1};  // the preset each state shows: [0] shown, [1] pulse
+    bool settled = false;   // the line's state: true the pulse state
+    bool running = false;   // a front is out
+    double from = 0;        // when the running front left the car
+};
+ColourWave g_colourWave;
+constexpr double kColourWaveSpeed = 400.0;  // metres a second
+constexpr float kPieceMoveAfter = 0.01f;  // metres: the Line writes a piece again when its middle or length moved this much
 bool g_layAgain = false;                // the spacing or size in effect changed while the arrows are on: for the tick
 bool g_poseAgain = false;               // the tilt in effect changed while the arrows are on: for the tick
+bool g_opacityDirty = false;            // the opacity in effect changed while the arrows are on: for the tick
 bool g_rowsTouched = false;             // a row's setter ran: the tick starts the watch for standing still anew
 const char* g_arrowsRefused = nullptr;  // why they could not start: tried again when a Show Arrows row is switched
 
@@ -196,6 +228,10 @@ constexpr double kBeatSayEvery = 2.0;  // seconds: a line about the beat at most
 uint64_t g_radioAt = 0;
 bool g_radioOk = false;
 int g_stationsNative = 0;
+// Whether the game has kRadioOnNative (0: not asked yet, 1: it has, -1: it has not), and what radioPlays last said
+// (-1: nothing yet), for its log line.
+int g_radioOnNative = 0;
+int g_radioPlaysSaid = -1;
 // The preset the chevron kind holds for this run of the arrows (colours, no kick): an index into probe::kIconPresets, or
 // -1 while it holds the game's own (the race's pink, with the kick).
 int g_kindHolds = -1;
@@ -432,6 +468,137 @@ bool readBeat(probe::Beat* out) {
     return probe::beatSound(*out);
 }
 
+// Whether the radio of the car (the player's vehicle; on foot none) plays. Asked only with Follows Music.
+bool radioPlays(const Entity& car, const Entity& ped) {
+    if (car == ped) return false;
+    if (g_radioOnNative == 0) {
+        g_radioOnNative = nativeExists(kRadioOnNative.id) ? 1 : -1;
+        if (g_radioOnNative < 0)
+            plog("route arrows: the game has no %s: the music counts as playing with the radio off too",
+                 kRadioOnNative.name);
+    }
+    if (g_radioOnNative < 0) return true;
+    const bool on = vh::invoke<BOOL>(kRadioOnNative.id, car, BOOL(FALSE)) != FALSE;
+    if (int(on) != g_radioPlaysSaid) {
+        plog("route arrows: the car's radio is %s", on ? "on: Follows Music goes by the music"
+                                                      : "off: Follows Music shows no music");
+        g_radioPlaysSaid = int(on);
+    }
+    return on;
+}
+
+// ---- the music as it sounds (local) ----------------------------------------------------------------------------------
+// The sound the game puts out, taken back from the default output (WASAPI loopback; under Wine the monitor of the
+// PulseAudio/PipeWire sink, so what else plays there is heard too), mixed to one channel and fed to probe::Ear. Polled
+// from the tick, never from a thread of its own: a plugin reload frees this DLL with no shutdown, and a thread running
+// in it then would fault. The stream, once open, stays open (its objects live in the system's DLLs); a reload opens
+// another. Opened at the first tick that wants it; a failure is logged once and not tried again.
+struct Loopback {
+    IAudioClient* client = nullptr;
+    IAudioCaptureClient* capture = nullptr;
+    int channels = 0, bits = 0;
+    bool isFloat = false, tried = false;
+    double lastData = -1e9;  // when a packet last came (nowSec)
+    unsigned saidCount = 0;  // onsets at the last log line,
+    double saidAt = -1e9;    // ...and when
+} g_loop;
+probe::Ear g_ear;
+std::vector<float> g_earMono;
+constexpr double kEarSayEvery = 10.0;   // seconds: a log line about the onsets heard at most this often
+constexpr double kEarStale = 1.0;       // seconds without a packet: the music is not heard
+constexpr int kEarPacketsATick = 64;    // packets read in one tick at most
+
+bool earOpen() {
+    g_loop.tried = true;
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(co) && co != RPC_E_CHANGED_MODE) return plog("route arrows: the music heard: no COM (0x%08lx)", co), false;
+    IMMDeviceEnumerator* devices = nullptr;
+    IMMDevice* device = nullptr;
+    WAVEFORMATEX* format = nullptr;
+    const char* failed = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                  reinterpret_cast<void**>(&devices));
+    if (FAILED(hr)) failed = "no device enumerator";
+    if (!failed && FAILED(hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, &device))) failed = "no default output";
+    if (!failed && FAILED(hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                 reinterpret_cast<void**>(&g_loop.client))))
+        failed = "no audio client";
+    if (!failed && FAILED(hr = g_loop.client->GetMixFormat(&format))) failed = "no mix format";
+    if (!failed) {
+        const bool extensible = format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && format->cbSize >= 22;
+        const uint32_t sub = extensible ? reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat.Data1 : 0;
+        g_loop.isFloat = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || sub == WAVE_FORMAT_IEEE_FLOAT;
+        const bool pcm = format->wFormatTag == WAVE_FORMAT_PCM || sub == WAVE_FORMAT_PCM;
+        g_loop.bits = format->wBitsPerSample;
+        g_loop.channels = format->nChannels;
+        if (!((g_loop.isFloat && g_loop.bits == 32) || (pcm && g_loop.bits == 16)) || g_loop.channels < 1)
+            failed = "a mix format it cannot read";
+    }
+    if (!failed && FAILED(hr = g_loop.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                                          2000000 /* 200 ms */, 0, format, nullptr)))
+        failed = "the loopback stream was refused";
+    if (!failed && FAILED(hr = g_loop.client->GetService(__uuidof(IAudioCaptureClient),
+                                                          reinterpret_cast<void**>(&g_loop.capture))))
+        failed = "no capture service";
+    if (!failed && FAILED(hr = g_loop.client->Start())) failed = "the stream did not start";
+    if (!failed) {
+        probe::earStart(g_ear, double(format->nSamplesPerSec));
+        plog("route arrows: the music heard: loopback of the default output, %lu Hz, %d channel(s), %d-bit %s",
+             format->nSamplesPerSec, g_loop.channels, g_loop.bits, g_loop.isFloat ? "float" : "integer");
+    } else {
+        plog("route arrows: the music heard: %s (0x%08lx); the Line follows the game's beat", failed, hr);
+        if (g_loop.capture) g_loop.capture->Release();
+        if (g_loop.client) g_loop.client->Release();
+        g_loop.capture = nullptr;
+        g_loop.client = nullptr;
+    }
+    if (format) CoTaskMemFree(format);
+    if (device) device->Release();
+    if (devices) devices->Release();
+    return !failed;
+}
+
+// Reads what came since the last tick into g_ear; true while the music is heard (a packet within kEarStale).
+bool earListen(double now, int sensitivity) {
+    if (!g_loop.tried) earOpen();
+    if (!g_loop.capture) return false;
+    UINT32 frames = 0;
+    for (int k = 0; k < kEarPacketsATick && SUCCEEDED(g_loop.capture->GetNextPacketSize(&frames)) && frames; ++k) {
+        BYTE* data = nullptr;
+        DWORD flags = 0;
+        UINT64 qpc = 0;
+        if (FAILED(g_loop.capture->GetBuffer(&data, &frames, &flags, nullptr, &qpc))) break;
+        g_earMono.assign(frames, 0.f);
+        if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
+            const int ch = g_loop.channels;
+            const float share = 1.f / float(ch);
+            for (UINT32 i = 0; i < frames; ++i) {
+                float sum = 0;
+                for (int c = 0; c < ch; ++c)
+                    sum += g_loop.isFloat ? reinterpret_cast<const float*>(data)[i * ch + c]
+                                          : reinterpret_cast<const int16_t*>(data)[i * ch + c] / 32768.f;
+                g_earMono[i] = sum * share;
+            }
+        }
+        // The packet's first frame as the system timed it, in 100 ns on the performance counter's clock; without
+        // that, as if its last frame were now.
+        double t0 = double(qpc) * 1e-7;
+        if (!qpc || std::fabs(t0 - now) > 2.0) t0 = now - double(frames) / g_ear.rate;
+        g_loop.capture->ReleaseBuffer(frames);
+        probe::earFeed(g_ear, g_earMono.data(), g_earMono.size(), t0, sensitivity);
+        g_loop.lastData = now;
+    }
+    const bool heard = now - g_loop.lastData < kEarStale;
+    if (heard && now - g_loop.saidAt >= kEarSayEvery) {
+        if (g_loop.saidAt > 0)
+            plog("route arrows: the music heard: %u onset(s) in %.0f s (sensitivity %d %%)", g_ear.count - g_loop.saidCount,
+                 now - g_loop.saidAt, sensitivity);
+        g_loop.saidAt = now;
+        g_loop.saidCount = g_ear.count;
+    }
+    return heard;
+}
+
 // The log's line about the music's beat while the Pulse row in effect is Follows Music: when the beat comes, goes,
 // or its tempo (to a tenth) or beats a wave change, at most one every kBeatSayEvery; a change within that is said once
 // it is over, as it then is. beat: null with none.
@@ -550,6 +717,11 @@ struct Chevron {
     probe::Ground lies, aimed;
     bool aimKnown, noGround, borrowed;
     int phase, pulses;
+    probe::ChevronPose pose;  // as last written into its slot, unscaled (the Line's swell writes it again, scaled)
+    float gain;               // the Line's swell it was last written with (1: none)
+    probe::LinePiece piece{};  // the Line: the piece last written (linePiece); length -1 when the slot holds another pose
+    double shockSeen = -1e9;   // the music heard: the last onset whose swell pulsed it (probe::shockReached)
+    bool pulsed = false;       // Beat Colours' Wave: last put in the pulse state (else the shown state, as created)
 };
 Chevron g_chevrons[kIconSlots - kIconSpare];
 static_assert(probe::kArrowMost + probe::kNearMost <= int(std::size(g_chevrons)), "a record for every arrow and every hint");
@@ -570,17 +742,30 @@ size_t groundList(const probe::ArrowRun& run) {
     return n;
 }
 
-// The request for one of our chevrons lying as pose says. place makes the chevron from it, and move writes its
-// transform, which is laid out the same, into the chevron's slot.
-IconDesc chevronDesc(const probe::ChevronPose& pose) {
+// The Line style (local): the values in effect make the arrows a line; the tilt they are posed with (0 for the line);
+// and what a chevron's length and width are multiplied by, with the swell `gain`.
+bool lineNow() { return inEffect().style == solo::kStyleLine; }
+float tiltNow() { return lineNow() ? 0.f : float(inEffect().tilt); }
+probe::LineScale scaleFor(float length, float gain) {
+    const Settings& s = inEffect();
+    return probe::lineScale(lineNow(), s.size, length, s.lineWidth, gain);
+}
+// A piece as long as one a spacing's chord draws: for a chevron laid or moved before the Line's pass draws it to the
+// next (linePieces), and for the hints.
+probe::LineScale scaleNow(float gain) { return scaleFor(probe::pieceLength(inEffect().spacing), gain); }
+
+// The request for one of our chevrons lying as pose says, its length and width multiplied as `scale` says. place makes
+// the chevron from it, and move writes its transform, which is laid out the same, into the chevron's slot.
+IconDesc chevronDesc(const probe::ChevronPose& pose, probe::LineScale scale) {
     IconDesc d{};
     d.kind = kIconChevronB;
     const probe::V3* axes[3] = {&pose.x, &pose.y, &pose.z};
     float* rows[3] = {d.x, d.y, d.z};
+    const float factor[3] = {scale.along, 1.f, scale.across};
     for (int a = 0; a < 3; ++a) {
-        rows[a][0] = axes[a]->x;
-        rows[a][1] = axes[a]->y;
-        rows[a][2] = axes[a]->z;
+        rows[a][0] = axes[a]->x * factor[a];
+        rows[a][1] = axes[a]->y * factor[a];
+        rows[a][2] = axes[a]->z * factor[a];
     }
     d.at[0] = d.at[3] = pose.at.x;  // the game's own requests repeat x in the fourth place
     d.at[1] = pose.at.y;
@@ -688,10 +873,12 @@ static_assert(probe::kArrowPlaceMax + probe::kNearPlaceMax + probe::kAimMax + pr
 // is no longer ours, or the slots did not pass checkIconSlots).
 bool moveChevron(Chevron& c, probe::V3 p, probe::V3 dir, probe::Ground ground) {
     if (!iconOurs(c.slot, c.at)) return false;
-    const probe::ChevronPose pose = probe::chevronPose(p, dir, ground, inEffect().size, float(inEffect().tilt));
-    alignas(16) const IconDesc d = chevronDesc(pose);
+    const probe::ChevronPose pose = probe::chevronPose(p, dir, ground, inEffect().size, tiltNow());
+    alignas(16) const IconDesc d = chevronDesc(pose, scaleNow(c.gain));
     if (!iconMove(c.slot, d)) return false;
     std::copy(d.at, d.at + 3, c.at);
+    c.pose = pose;
+    c.piece = {};  // no longer the Line's piece: its pass draws it again
     if (c.slot == g_evidence.slot) std::copy(d.at, d.at + 3, g_evidence.at);  // its colours are read where it now is
     return true;
 }
@@ -783,7 +970,7 @@ struct ChevronProps {
     void fade(int i, int step) {
         const Chevron& c = g_chevrons[i];
         if (!iconOurs(c.slot, c.at)) return;
-        const float share = probe::fadeShare(step);
+        const float share = probe::fadeShare(step) * solo::opacityShare(inEffect().opacity);
         iconFade(c.slot, share);
         if (g_evidence.strengthRead || !(share < 1.f)) return;
         g_evidence.strengthRead = true;
@@ -825,13 +1012,18 @@ struct ChevronProps {
             found ? lessRoute(ground, at.pos.z) : probe::groundBorrowed(at.pos, at.dir, g_groundList, listed);
         if (!found) ground = overRoute(lies, at.pos.z);
         const Settings& set = inEffect();
-        const probe::ChevronPose pose = probe::chevronPose(at.pos, at.dir, ground, set.size, float(set.tilt));
-        alignas(16) const IconDesc d = chevronDesc(pose);
+        const probe::ChevronPose pose = probe::chevronPose(at.pos, at.dir, ground, set.size, tiltNow());
+        alignas(16) const IconDesc d = chevronDesc(pose, scaleNow(1.f));
         const int slot = iconCreate(d);
         if (slot < 0 || slot >= kIconSlots) return unfilled("the game made none", inUse);
         iconState(slot, kIconShown);
+        const bool pulsed = g_colourWave.on && g_colourWave.settled && !hints;
+        if (pulsed) iconState(slot, kIconPulse);
         iconNumber(slot, set.size);
-        *c = Chevron{slot, {pose.at.x, pose.at.y, pose.at.z}, lies, {}, false, !found, !found, probe::kNoPhase, 0};
+        if (set.opacity != solo::kOpacityMost) iconFade(slot, solo::opacityShare(set.opacity));  // created at strength 1
+        *c = Chevron{slot, {pose.at.x, pose.at.y, pose.at.z}, lies, {}, false, !found, !found, probe::kNoPhase, 0,
+                     pose, 1.f};
+        c->pulsed = pulsed;
         *out = int(c - std::begin(g_chevrons));
         for (ArrowCount* n : {&g_arrowWindow, &g_arrowTotal}) ++(hints ? n->hintsPlaced : n->placed);
         if (c->noGround && !hints) ++g_arrowWindow.noGround;
@@ -935,6 +1127,8 @@ const char* startArrows() {
     // fade out and are laid again for a slide.
     g_routeKind = kRouteWaypoint;
     g_kindHolds = setChevronKind(&probe::kIconPresets[inEffect().colour]) ? inEffect().colour : -1;
+    g_sweepTo = -1;
+    g_colourWave = ColourWave{};
     g_iconSlotsWritable = checkIconSlots();
     for (Chevron& c : g_chevrons) c.slot = -1;
     g_run.arrows.reserve(probe::kArrowMost);
@@ -962,7 +1156,8 @@ const char* startArrows() {
     g_smoothWork.reserve(kSmoothWorkMost);
     g_wholeRoute.reserve(kGpsMaxCount);
     g_arrowsOn = true;
-    g_colourDirty = g_layAgain = g_poseAgain = g_rowsTouched = g_arrowsWaiting = g_arrowsShort = g_routeEndKnown = false;
+    g_colourDirty = g_layAgain = g_poseAgain = g_opacityDirty = g_rowsTouched = g_arrowsWaiting = g_arrowsShort =
+        g_routeEndKnown = false;
     g_slotsLookAt = 0;
     g_slotsSaid = -1;
     g_slotChoice = probe::SlotChoice{};
@@ -1046,9 +1241,11 @@ void followKind(int kind) {
     g_layAgain = g_layAgain || marks.layAgain;
     g_poseAgain = g_poseAgain || marks.poseAgain;
     g_colourDirty = g_colourDirty || marks.colour;
-    plog("route arrows: now on a %s route, with its values: laid again %s, posed anew %s, colour changed %s",
+    g_opacityDirty = g_opacityDirty || marks.opacity;
+    plog("route arrows: now on a %s route, with its values: laid again %s, posed anew %s, colour changed %s, "
+         "opacity changed %s",
          solo::kKindNames[kind].route, marks.layAgain ? "yes" : "no", marks.poseAgain ? "yes" : "no",
-         marks.colour ? "yes" : "no");
+         marks.colour ? "yes" : "no", marks.opacity ? "yes" : "no");
 }
 
 // The route the arrows follow (probe::routeSlot chooses among the slots at the time `now`, the car at `car`; the slot
@@ -1394,7 +1591,8 @@ void arrowsStep(double now) {
                 Chevron& c = g_chevrons[a.prop];
                 posed += moveChevron(c, a.pos, a.dir, overRoute(c.lies, a.pos.z));
             }
-        plog("route arrows: now tilted %d degrees: %d chevron(s) posed anew", inEffect().tilt, posed);
+        plog("route arrows: now tilted %d degrees, line width %.2f m: %d chevron(s) posed anew", int(tiltNow()),
+             inEffect().lineWidth, posed);
     }
     const Settings& set = inEffect();  // read after the route: a route of another kind brings its values in this tick
     logRouteSlots(now, here);
@@ -1415,9 +1613,15 @@ void arrowsStep(double now) {
     // and each pulses at its place's next time in the new wave.
     probe::Beat beat;
     const bool music = set.pulse == kPulseMusic;
-    const bool onBeat = music && readBeat(&beat);
+    const bool radioOn = music && radioPlays(car, ped);
+    const bool onBeat = radioOn && readBeat(&beat);
     if (music) logBeat(onBeat ? &beat : nullptr, now);
-    const int arrows = probe::waveArrows(probe::beatHeld(g_beatHold, music, onBeat, now), set.spacing);
+    const bool held = probe::beatHeld(g_beatHold, music, onBeat, now);
+    const int arrows = probe::waveArrows(held, set.spacing);
+    // The music as heard (local): with Follows Music, while the game has a station playing (its beat holds), the Line's
+    // swell and Beat Colours go by the onsets of the sound itself; the game's beat is that of the game's own track,
+    // which a station playing other music (the Custom Radio's songs) keeps.
+    const bool heard = radioOn && held && (lineNow() || set.beatColours != solo::kBeatColoursOff) && earListen(now, set.sensitivity);
     const double step = probe::pulseStep(arrows);
     if (onBeat) {
         for (const probe::PlacedArrow& a : g_run.arrows) {
@@ -1429,6 +1633,120 @@ void arrowsStep(double now) {
         probe::waveToBeat(g_wave, beat, g_waveLead, here, now, step);
     } else {
         probe::waveStep(g_wave, set.pulse == kPulseSpeed || music, here, now, set.spacing, step);
+    }
+    // Beat Colours (local): with a beat, the chevron kind steps to the next colour round the wheel as the wave's period
+    // starts again (its share of the period falls back) or, Every Bar, as the bar's first beat comes. Memory only, as a
+    // new colour from the Colour row is; it stays where it got to while there is no beat.
+    // Sweep: the colour running out is taken by the whole line once its swell has passed the far end, or at once when
+    // the sweep is no longer wanted (the music heard stopped, or another choice).
+    if (g_sweepTo >= 0 && (now >= g_sweepEndAt || !heard || set.beatColours != solo::kBeatColoursSweep)) {
+        if (setChevronKind(&probe::kIconPresets[g_sweepTo], true)) g_kindHolds = g_sweepTo;
+        g_sweepTo = -1;
+    }
+    // Wave: the front, if one is out, puts each piece of the route it has come to in its state; reach: how far out it is
+    // (a front cut short goes all the way at once). Once every piece is in it, the line has settled there. The kind goes
+    // back to one colour, the one the line was turning to, when the music heard stops or another choice is made.
+    ColourWave& cw = g_colourWave;
+    auto frontOn = [&](double reach) {
+        const bool to = !cw.settled;
+        bool all = true;
+        for (const probe::PlacedArrow& a : g_run.arrows) {
+            Chevron& c = g_chevrons[a.prop];
+            if (c.pulsed == to) continue;
+            if (probe::flatDist(a.pos, here) > reach || !iconOurs(c.slot, c.at)) {
+                all = false;
+                continue;
+            }
+            iconState(c.slot, to ? kIconPulse : kIconShown);
+            iconNumber(c.slot, set.size);
+            c.pulsed = to;
+        }
+        if (!all) return;
+        cw.settled = to;
+        cw.running = false;
+    };
+    if (cw.on && (!heard || set.beatColours != solo::kBeatColoursRoll)) {
+        const int last = cw.shows[cw.running ? !cw.settled : cw.settled];
+        if (setChevronKind(&probe::kIconPresets[last], true)) g_kindHolds = last;
+        cw = ColourWave{};
+        plog("route arrows: Beat Colours' Wave ends (%s)", heard ? "another choice" : "no music heard");
+    }
+    if (cw.on && cw.running) frontOn((now - cw.from) * kColourWaveSpeed);
+    // The Line with Follows Music shows nothing of the music while none is heard (no station playing, the radio off,
+    // nothing at the output): no swell, no pulse (below), and the Colour row's colour, not the game's beat's.
+    const bool still = lineNow() && music && !heard;
+    if (still && g_kindHolds >= 0 && g_kindHolds != set.colour && setChevronKind(&probe::kIconPresets[set.colour], true)) g_kindHolds = set.colour;
+    if (heard && set.beatColours != solo::kBeatColoursOff) {
+        // On the music heard: Every Wave and Sweep at each onset (no faster than kColourTurnLeast), Every Bar at every
+        // fourth.
+        const unsigned count = g_ear.count;
+        const bool turn = set.beatColours == solo::kBeatColoursBar ? count / 4 != g_onsetsSeen / 4
+                                                                   : count != g_onsetsSeen && now - g_colourTurnAt >= kColourTurnLeast;
+        // The colour comes from the music: the latest onset's tone and strength (solo::musicBeatColour); a turn to the
+        // colour the arrows have changes nothing.
+        const probe::Onset& onset = g_ear.onsets[(count + probe::kEarOnsets - 1) % probe::kEarOnsets];
+        const int toColour = turn ? solo::musicBeatColour(g_sweepTo >= 0 ? g_sweepTo : g_kindHolds, onset.tone, onset.strength) : -1;
+        if (turn && set.beatColours == solo::kBeatColoursSweep && toColour != (g_sweepTo >= 0 ? g_sweepTo : g_kindHolds)) {
+            // A sweep still running ends first. Then the kind's light (what a piece shows as it pulses) and flash take
+            // the next colour, its base keeps the one the line has: the pieces pulse in the new colour as the onset's
+            // swell comes to them (the pulses on the music heard, below), and all of it turns at g_sweepEndAt.
+            if (g_sweepTo >= 0 && setChevronKind(&probe::kIconPresets[g_sweepTo], true)) g_kindHolds = g_sweepTo;
+            g_sweepTo = -1;
+            const int next = toColour;
+            probe::IconPreset mixed = probe::kIconPresets[next];
+            if (g_kindHolds >= 0) mixed.names[probe::kPlaceBase] = probe::kIconPresets[g_kindHolds].names[probe::kPlaceBase];
+            if (setChevronKind(&mixed, true)) {
+                double farthest = 0;
+                for (const probe::PlacedArrow& a : g_run.arrows) farthest = std::max(farthest, probe::flatDist(a.pos, here));
+                g_sweepTo = next;
+                g_sweepEndAt = g_ear.onsets[(count - 1) % probe::kEarOnsets].at + farthest / probe::kShockSpeed + probe::kShockFade;
+            }
+            g_colourTurnAt = now;
+        } else if (turn && set.beatColours == solo::kBeatColoursRoll) {
+            // Wave: the state the line is not in takes the next colour, and a front runs out from the car (above). A
+            // front still out first goes all the way.
+            if (!cw.on) {
+                const int holds = g_kindHolds >= 0 ? g_kindHolds : set.colour;
+                cw.on = true;
+                cw.shows[0] = cw.shows[1] = holds;
+                cw.settled = false;
+                plog("route arrows: Beat Colours' Wave starts from %s", probe::kIconPresets[holds].label);
+            }
+            const int cur = cw.shows[cw.running ? !cw.settled : cw.settled];
+            const int next = solo::musicBeatColour(cur, onset.tone, onset.strength);
+            if (next != cur) {
+                if (cw.running) frontOn(1e9);
+                if (cw.running) {  // a piece no longer ours stays as it is
+                    cw.settled = !cw.settled;
+                    cw.running = false;
+                }
+                int shows[2] = {cw.shows[0], cw.shows[1]};
+                shows[!cw.settled] = next;
+                if (setChevronKind(&probe::kIconPresets[shows[0]], true, &probe::kIconPresets[shows[1]])) {
+                    cw.shows[0] = shows[0];
+                    cw.shows[1] = shows[1];
+                    cw.running = true;
+                    cw.from = onset.at;
+                    g_kindHolds = next;
+                }
+            }
+            g_colourTurnAt = now;
+        } else if (turn && set.beatColours != solo::kBeatColoursSweep) {
+            if (toColour != g_kindHolds && setChevronKind(&probe::kIconPresets[toColour], true)) g_kindHolds = toColour;
+            g_colourTurnAt = now;
+        }
+        if (turn || set.beatColours == solo::kBeatColoursBar) g_onsetsSeen = count;
+    } else if (onBeat && !still && set.beatColours != solo::kBeatColoursOff && set.beatColours != solo::kBeatColoursSweep &&
+               set.beatColours != solo::kBeatColoursRoll) {
+        const double share = probe::waveShare(beat);
+        const bool turn = set.beatColours == solo::kBeatColoursBar ? beat.inBar < g_beatBarSeen
+                                                                   : share < g_beatShareSeen - 0.5;
+        if (turn) {
+            const int next = solo::nextBeatColour(g_kindHolds);
+            if (setChevronKind(&probe::kIconPresets[next], true)) g_kindHolds = next;
+        }
+        g_beatShareSeen = share;
+        g_beatBarSeen = beat.inBar;
     }
     if (arrows != g_waveArrows) {
         g_waveArrows = arrows;
@@ -1645,14 +1963,57 @@ void arrowsStep(double now) {
         ++lost;
         return false;
     };
+    // On the music heard (local), the arrows on the route pulse as each onset's swell comes to them (shockReached), not
+    // with the game's wave, whose beat is the game's own track's; the hints keep the game's wave.
     for (const probe::ArrowRun* run : {&g_run, &g_near}) {
+        const bool byEar = heard && run == &g_run;
         for (const probe::PlacedArrow& a : run->arrows) {
-            if (!due(a) || set.pulse == kPulseOff) continue;
-            const int slot = g_chevrons[a.prop].slot;
-            iconState(slot, kIconPulse);
-            iconNumber(slot, set.size);
+            Chevron& c = g_chevrons[a.prop];
+            bool pulse = due(a) && !byEar && !(still && run == &g_run);
+            if (cw.on && run == &g_run) continue;  // Wave: a piece's state is its colour; no pulse moves it
+            if (byEar) {
+                const double t = probe::shockReached(g_ear, now, probe::flatDist(a.pos, here));
+                if (t > c.shockSeen && iconOurs(c.slot, c.at)) {
+                    c.shockSeen = t;
+                    pulse = true;
+                }
+            }
+            if (!pulse || set.pulse == kPulseOff) continue;
+            iconState(c.slot, kIconPulse);
+            iconNumber(c.slot, set.size);
+            c.pulsed = true;
         }
         for (const probe::PlacedArrow& a : run->leaving) due(a);
+    }
+    // The Line (local): each arrow on the route drawn as the piece to the next (probe::linePiece), as wide as the line
+    // and its swell make it: widening as its pulse comes and narrowing again (probe::lineSwell; on the music heard
+    // probe::shockSwell). Its transform is written again where its middle or length moved by kPieceMoveAfter (a laid
+    // or moved chevron, which holds another pose; a next one laid, taken or moved) or its width by kSwellWriteAfter. The
+    // hints keep their own pose and width. With the Pulse row off every piece has the line's width.
+    if (lineNow()) {
+        const std::vector<probe::PlacedArrow>& arrows = g_run.arrows;
+        for (size_t i = 0; i < arrows.size(); ++i) {
+            const probe::PlacedArrow& a = arrows[i];
+            Chevron& c = g_chevrons[a.prop];
+            const probe::LinePiece piece =
+                probe::linePiece(a.pos, a.dir, i + 1 < arrows.size() ? &arrows[i + 1].pos : nullptr, set.spacing);
+            const float gain = set.pulse == kPulseOff || still ? 1.f
+                               : heard ? probe::shockSwell(g_ear, now, probe::flatDist(piece.at, here), set.swell)
+                                       : probe::lineSwell(g_wave.clock, c.phase, g_waveArrows, set.swell);
+            const bool moved = c.piece.length < 0 || std::fabs(piece.length - c.piece.length) > kPieceMoveAfter ||
+                               probe::flatDist(piece.at, c.piece.at) > kPieceMoveAfter ||
+                               std::fabs(piece.at.z - c.piece.at.z) > kPieceMoveAfter ||
+                               std::fabs(piece.dir.x - c.piece.dir.x) + std::fabs(piece.dir.y - c.piece.dir.y) > 1e-3f;
+            if ((!moved && std::fabs(gain - c.gain) <= kSwellWriteAfter) || !iconOurs(c.slot, c.at)) continue;
+            const probe::ChevronPose pose = probe::chevronPose(piece.at, piece.dir, overRoute(c.lies, piece.at.z), set.size, 0.f);
+            alignas(16) const IconDesc d = chevronDesc(pose, scaleFor(piece.length, gain));
+            if (!iconMove(c.slot, d)) continue;
+            c.gain = gain;
+            c.pose = pose;
+            c.piece = piece;
+            std::copy(d.at, d.at + 3, c.at);
+            if (c.slot == g_evidence.slot) std::copy(d.at, d.at + 3, g_evidence.at);
+        }
     }
     if (lost) {
         const int n = probe::recycleArrows(g_run, props) + probe::recycleArrows(g_near, hintProps);
@@ -1680,7 +2041,23 @@ void arrowsTick(double now) {
     if (g_colourDirty) {
         g_colourDirty = false;
         const int want = inEffect().colour;
+        g_sweepTo = -1;
+        g_colourWave = ColourWave{};
         if (setChevronKind(&probe::kIconPresets[want])) g_kindHolds = want;
+    }
+    if (g_opacityDirty) {  // every chevron out takes the new opacity where it lies, with the fade step it shows
+        g_opacityDirty = false;
+        const float opacity = solo::opacityShare(inEffect().opacity);
+        int changed = 0;
+        for (const probe::ArrowRun* run : {&g_run, &g_near})
+            for (const std::vector<probe::PlacedArrow>* list : {&run->arrows, &run->leaving})
+                for (const probe::PlacedArrow& a : *list) {
+                    const Chevron& c = g_chevrons[a.prop];
+                    if (!iconOurs(c.slot, c.at)) continue;
+                    iconFade(c.slot, probe::fadeShare(a.step) * opacity);
+                    ++changed;
+                }
+        plog("route arrows: now at %d%% opacity: %d chevron(s) restyled", inEffect().opacity, changed);
     }
     const int asked = g_asksTotal.n;
     const double t0 = nowSec();
@@ -1749,7 +2126,7 @@ void resetState() {
         g_sets[k] = Settings{};
         g_sets[k].colour = solo::kColourDefaults[k];
     }
-    g_colourDirty = g_layAgain = g_poseAgain = g_rowsTouched = false;
+    g_colourDirty = g_layAgain = g_poseAgain = g_opacityDirty = g_rowsTouched = false;
     g_arrowsRefused = nullptr;
     g_arrowsOn = g_arrowsWaiting = g_arrowsShort = g_routeEndKnown = false;
     g_slotChoice = probe::SlotChoice{};
@@ -1840,6 +2217,46 @@ void onTilt(int kind, int degrees) {
     if (degrees < 0 || degrees > probe::kChevronTiltMost || degrees == s.tilt) return;
     s.tilt = degrees;
     if (kind == g_routeKind) g_poseAgain = g_arrowsOn;
+}
+// Local rows. A new style while the arrows are on and follow a route of its kind: the tick lays them again; a new line
+// width: the tick poses them anew; Beat Colours: the tick sets the Colour row's colour again (switched off, the colour
+// it had stepped to goes).
+void onStyle(int kind, int picked) {
+    Settings& s = g_sets[kind];
+    g_rowsTouched = true;
+    if (picked < 0 || picked >= solo::kStyleChoices || picked == s.style) return;
+    s.style = picked;
+    if (kind == g_routeKind) g_layAgain = g_arrowsOn;
+}
+void onLineWidth(int kind, float width) {
+    Settings& s = g_sets[kind];
+    g_rowsTouched = true;
+    if (!(width >= probe::kLineWidthLeast - 1e-4 && width <= probe::kLineWidthMost + 1e-4) || width == s.lineWidth) return;
+    s.lineWidth = width;
+    if (kind == g_routeKind) g_poseAgain = g_arrowsOn;
+}
+// A new opacity while the arrows are on and follow a route of its kind: the tick sets every chevron's strength to it.
+void onOpacity(int kind, int percent) {
+    Settings& s = g_sets[kind];
+    g_rowsTouched = true;
+    if (percent < solo::kOpacityLeast || percent > solo::kOpacityMost || percent == s.opacity) return;
+    s.opacity = percent;
+    if (kind == g_routeKind) g_opacityDirty = g_arrowsOn;
+}
+void onSwell(int kind, int percent) {
+    g_rowsTouched = true;
+    if (percent >= 0 && percent <= probe::kLineSwellMost) g_sets[kind].swell = percent;
+}
+void onSensitivity(int kind, int percent) {
+    g_rowsTouched = true;
+    if (percent >= probe::kEarSensitivityLeast && percent <= probe::kEarSensitivityMost) g_sets[kind].sensitivity = percent;
+}
+void onBeatColours(int kind, int picked) {
+    Settings& s = g_sets[kind];
+    g_rowsTouched = true;
+    if (picked < 0 || picked >= solo::kBeatColourChoices || picked == s.beatColours) return;
+    s.beatColours = picked;
+    if (kind == g_routeKind) g_colourDirty = g_arrowsOn;
 }
 // A new size or spacing while the arrows are on and follow a route of its kind: the tick lays them again.
 void onSize(int kind, float size) {

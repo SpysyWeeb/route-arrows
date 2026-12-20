@@ -55,7 +55,7 @@ constexpr uint32_t kSelectedFill = 0x22E8CD33u, kRuleColour = 0xFFFFFF1Fu, kTabB
 constexpr int kAlignLeft = 0, kAlignCentre = 1, kAlignRight = 2;  // drawText's
 // The header line before the first row of each section but the top's (by solo::Section), and the one before the State
 // text.
-const char* const kSectionNames[] = {nullptr, "Look", "Where", "When"};
+const char* const kSectionNames[] = {nullptr, "Look", "Where", "When", "Style"};
 const char* const kStateHeader = "State";
 // While the menu asks for its new key the Menu Key line says so in place of the key.
 const char* const kAskText = "Press a key";
@@ -406,6 +406,12 @@ void applyRow(int kind, int row, int pos) {
     case solo::kRowFadeStopped:
         onSetting(s.stoppedAfter, int(value), probe::kIdleAfterLeast, probe::kIdleAfterMost);
         break;
+    case solo::kRowStyle: onStyle(kind, pos); break;
+    case solo::kRowOpacity: onOpacity(kind, int(value)); break;
+    case solo::kRowLineWidth: onLineWidth(kind, float(value)); break;
+    case solo::kRowSwell: onSwell(kind, int(value)); break;
+    case solo::kRowSensitivity: onSensitivity(kind, int(value)); break;
+    case solo::kRowBeatColours: onBeatColours(kind, pos); break;
     }
 }
 
@@ -426,6 +432,12 @@ bool rowHolds(int kind, int row, int pos) {
     case solo::kRowHints: return s.hintsWithin == int(value);
     case solo::kRowVehicleOnly: return s.vehicleOnly == (pos != 0);
     case solo::kRowFadeStopped: return s.stoppedAfter == int(value);
+    case solo::kRowStyle: return s.style == pos;
+    case solo::kRowOpacity: return s.opacity == int(value);
+    case solo::kRowLineWidth: return s.lineWidth == float(value);
+    case solo::kRowSwell: return s.swell == int(value);
+    case solo::kRowSensitivity: return s.sensitivity == int(value);
+    case solo::kRowBeatColours: return s.beatColours == pos;
     }
     return false;
 }
