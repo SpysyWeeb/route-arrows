@@ -160,13 +160,13 @@ void noteIconFault() {
 }
 
 // ---- the five calls: the only calls into the game's icon code -----------------------------------------------------------
-// None is made once one has failed, nor for a slot outside the table.
+// None is made once one has failed, nor for a slot outside the table. WINAPI: the game is a Windows program under PengVIn too.
 bool iconCallable(int slot) { return !g_iconBroken && slot >= 0 && slot < kIconSlots; }
 
 int iconCreate(const IconDesc& d) {
     if (g_iconBroken) return -1;
     g_iconIn = true;
-    const int slot = reinterpret_cast<int (*)(const IconDesc*)>(g_base + kIconCreateRva)(&d);
+    const int slot = reinterpret_cast<int (WINAPI*)(const IconDesc*)>(g_base + kIconCreateRva)(&d);
     g_iconIn = false;
     return slot;
 }
@@ -174,7 +174,7 @@ int iconCreate(const IconDesc& d) {
 void iconNumber(int slot, float n) {
     if (!iconCallable(slot)) return;
     g_iconIn = true;
-    reinterpret_cast<void (*)(int, float, int)>(g_base + kIconNumberRva)(slot, n, 0);
+    reinterpret_cast<void (WINAPI*)(int, float, int)>(g_base + kIconNumberRva)(slot, n, 0);
     g_iconIn = false;
 }
 
@@ -182,7 +182,7 @@ void iconState(int slot, uint32_t state) {
     if (!iconCallable(slot)) return;
     const IconStates list{1, 1, &state, 0};
     g_iconIn = true;
-    reinterpret_cast<void (*)(int, const IconStates*)>(g_base + kIconStateRva)(slot, &list);
+    reinterpret_cast<void (WINAPI*)(int, const IconStates*)>(g_base + kIconStateRva)(slot, &list);
     g_iconIn = false;
 }
 
@@ -190,7 +190,7 @@ void iconState(int slot, uint32_t state) {
 void iconRemove(int slot) {
     if (!iconCallable(slot)) return;
     g_iconIn = true;
-    reinterpret_cast<void (*)(int, uint8_t, uint32_t, uint8_t)>(g_base + kIconRemoveRva)(slot, 0, 0, 1);
+    reinterpret_cast<void (WINAPI*)(int, uint8_t, uint32_t, uint8_t)>(g_base + kIconRemoveRva)(slot, 0, 0, 1);
     g_iconIn = false;
 }
 
@@ -198,7 +198,7 @@ void iconRemove(int slot) {
 void iconFade(int slot, float share) {
     if (!iconCallable(slot)) return;
     g_iconIn = true;
-    reinterpret_cast<void (*)(int, float)>(g_base + kIconFadeRva)(slot, share);
+    reinterpret_cast<void (WINAPI*)(int, float)>(g_base + kIconFadeRva)(slot, share);
     g_iconIn = false;
 }
 
@@ -219,7 +219,7 @@ bool checkIconSlots() {
         const uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress), end = start + mbi.RegionSize;
         if (mbi.State != MEM_COMMIT || (mbi.Protect != PAGE_READWRITE && mbi.Protect != PAGE_WRITECOPY) || at < start || at >= end) {
             plog("route arrows: the game's icon slots are not all writable (at 0x%llX: state 0x%lX, protect 0x%lX, region 0x%llX size 0x%llX): the arrows fade out and are laid again where they would slide",
-                 (unsigned long long)at, mbi.State, mbi.Protect, (unsigned long long)start, (unsigned long long)mbi.RegionSize);
+                 (unsigned long long)at, (unsigned long)mbi.State, (unsigned long)mbi.Protect, (unsigned long long)start, (unsigned long long)mbi.RegionSize);
             return false;
         }
         at = end;
@@ -241,12 +241,14 @@ bool iconWrite(int slot, uintptr_t offset, const void* src, size_t n) {
 // little out for that frame and cannot fault.
 bool iconMove(int slot, const IconDesc& d) { return iconWrite(slot, kIconTransform, d.x, kIconTransformSize); }
 
+#if !ROUTE_PENGVIN
 // Hides one of our chevrons where it lies: its strength, which the game multiplies what shows of it by every frame,
 // becomes 0, one aligned float. For the unload, which may not call the game's remove: the slot stays taken.
 bool iconHide(int slot) {
     const float none = 0.f;
     return iconWrite(slot, kIconStrength, &none, sizeof none);
 }
+#endif
 
 // ---- colours ------------------------------------------------------------------------------------------------------------
 struct ColourTable { uintptr_t records; uint16_t count; uint32_t variant; };

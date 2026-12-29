@@ -63,7 +63,15 @@ const char* const kAskText = "Press a key";
 // settings, its log and its home are. The first two values are filled in as the tab is drawn (drawAbout).
 constexpr int kAboutLines = 5;
 const char* const kAboutLabels[kAboutLines] = {"Version", "Runs on", "Settings", "Log", "Home"};
+#if ROUTE_PENGVIN
+const char* const kHookText = "PengVIn, mod interface %u.%u.%u";
+#define ROUTE_FILE "RouteArrows.so"
+#define ROUTE_AGAIN "Restart the game"
+#else
 const char* const kHookText = "ViceHook %u.%u.%u";  // getHookVersion's 0xMMmmpp as three numbers
+#define ROUTE_FILE "RouteArrows.asi"
+#define ROUTE_AGAIN "Reload the plugins or restart the game"
+#endif
 const char* const kHome = "github.com/SpysyWeeb/route-arrows";
 
 // ---- state ----------------------------------------------------------------------------------------------------------
@@ -152,6 +160,9 @@ double g_changedAt = 0;
 // fn(arg) under a structured exception handler: 0, or the exception's code (1 for a code of 0). Nothing else is in this
 // function: __try takes no object that needs unwinding.
 unsigned sehCall(void (*fn)(void*), void* arg) {
+#if ROUTE_PENGVIN
+    return hostGuarded(fn, arg);
+#else
     unsigned code = 0;
     __try {
         fn(arg);
@@ -159,6 +170,7 @@ unsigned sehCall(void (*fn)(void*), void* arg) {
         return code ? code : 1;
     }
     return 0;
+#endif
 }
 
 // A piece of the plugin's work, by its name in the log. Nothing C++ may leave it either: an exception is caught and
@@ -304,7 +316,7 @@ bool writeIni() {
             DeleteFileW(temp);
         }
     }
-    plog("RouteArrows.ini could not be written (%s, error %lu): the change holds until the game closes", step, error);
+    plog("RouteArrows.ini could not be written (%s, error %lu): the change holds until the game closes", step, (unsigned long)error);
     return false;
 }
 
@@ -393,11 +405,16 @@ void applyRow(int kind, int row, int pos) {
     switch (row) {
     case solo::kRowArrows: onArrowsRow(kind, pos != 0); break;
     case solo::kRowColour: onColour(kind, pos); break;
-    case solo::kRowSize: onSize(kind, float(value)); break;
-    case solo::kRowTilt: onTilt(kind, int(value)); break;
+    case solo::kRowSize: onSetting(s.size, float(value), probe::kChevronSizeLeast, probe::kChevronSizeMost); break;
+    case solo::kRowThickness: onSetting(s.thickness, float(value), solo::kThickLeast, solo::kThickMost); break;
+    case solo::kRowTransparency: onSetting(s.transparency, int(value), 0, solo::kSeeThroughMost); break;
+    case solo::kRowTilt: onSetting(s.tilt, int(value), 0, probe::kChevronTiltMost); break;
     case solo::kRowPulse: onPulse(kind, pos); break;
-    case solo::kRowDistance: onDistance(kind, int(value)); break;
-    case solo::kRowSpacing: onSpacing(kind, int(value)); break;
+    case solo::kRowDistance: onSetting(s.reach, int(value), probe::kArrowReachLeast, probe::kArrowReachMost); break;
+    case solo::kRowSpacing: onSetting(s.spacing, int(value), probe::kArrowSpacingLeast, solo::kSpacingMost); break;
+    case solo::kRowWider: onSetting(s.wider, int(value), solo::kWiderLeast, solo::kWiderMost); break;
+    case solo::kRowTurnsOnly: onSetting(s.turnsOnly, pos != 0); break;
+    case solo::kRowLead: onSetting(s.lead, pos != 0); break;
     case solo::kRowLane: onLane(kind, pos); break;
     case solo::kRowHints:
         onSetting(s.hintsWithin, int(value), probe::kNearWithinLeast, probe::kNearWithinMost);
@@ -418,10 +435,15 @@ bool rowHolds(int kind, int row, int pos) {
     case solo::kRowArrows: return s.arrows == (pos != 0);
     case solo::kRowColour: return s.colour == pos;
     case solo::kRowSize: return s.size == float(value);
+    case solo::kRowThickness: return s.thickness == float(value);
+    case solo::kRowTransparency: return s.transparency == int(value);
     case solo::kRowTilt: return s.tilt == int(value);
     case solo::kRowPulse: return s.pulse == pos;
     case solo::kRowDistance: return s.reach == int(value);
     case solo::kRowSpacing: return s.spacing == int(value);
+    case solo::kRowWider: return s.wider == int(value);
+    case solo::kRowTurnsOnly: return s.turnsOnly == (pos != 0);
+    case solo::kRowLead: return s.lead == (pos != 0);
     case solo::kRowLane: return s.lane == pos;
     case solo::kRowHints: return s.hintsWithin == int(value);
     case solo::kRowVehicleOnly: return s.vehicleOnly == (pos != 0);
@@ -799,10 +821,11 @@ void soloStart() {
     g_soloDirKnown = asiFolder(g_soloDir, kPathMost);
     if (g_soloDirKnown) g_log = openLogIn(g_soloDir);
     programName(g_program, kProgramMost);
-    plog("Route Arrows %s (build %s) on ViceHook %06X; program %s", kVersion, kBuildStamp, getHookVersion(), g_program);
+    plog("Route Arrows %s (build %s) on " ROUTE_HOST " %06X; program %s", kVersion, kBuildStamp, getHookVersion(), g_program);
 
     solo::Ini ini = solo::defaultIni();
     const IniFile found = readIni(&ini);
+    if (found == IniFile::Read) solo::syncNewRows(ini);
     static_assert(sizeof g_menu.pos == sizeof ini.pos, "the menu keeps every kind's positions as the ini reads them");
     static_assert(sizeof g_menu.synced == sizeof ini.synced, "the menu keeps the synced rows as the ini reads them");
     std::memcpy(g_menu.pos, ini.pos, sizeof g_menu.pos);
@@ -840,7 +863,7 @@ void soloStart() {
     else plog("menu key: %s", key);
 
     padLookUp();
-    plog("controller: %s", g_padState ? "asked through ViceHook each frame the menu is open"
+    plog("controller: %s", g_padState ? "asked through " ROUTE_HOST " each frame the menu is open"
                                       : "through ViceHook's key handler (this ViceHook has no getPadState or no "
                                         "gameInView)");
     windowLookUp();
@@ -851,7 +874,7 @@ void soloStart() {
 
     char opens[48] = "no menu key (see RouteArrows.ini)", line[192];  // as the corner message says it
     if (g_menuKey) snprintf(opens, sizeof opens, "%s opens its menu", key);
-    snprintf(line, sizeof line, "Route Arrows %s: %s; its log and settings are beside RouteArrows.asi", kVersion,
+    snprintf(line, sizeof line, "Route Arrows %s: %s; its log and settings are beside " ROUTE_FILE, kVersion,
              opens);
     logLine(line);
 
@@ -874,14 +897,14 @@ void soloFaultStop(bool atStart) {
     if (atStart) {
         plog("a fault at the start: stopped until the plugins are reloaded or the game restarts");
         snprintf(g_stoppedText, sizeof g_stoppedText,
-                 "Route Arrows stopped after a fault at its start (see RouteArrows.log). Reload the plugins or restart "
-                 "the game to start it again.");
+                 "Route Arrows stopped after a fault at its start (see RouteArrows.log). " ROUTE_AGAIN
+                 " to start it again.");
     } else {
         plog("%d faults in %.0f s: stopped until the plugins are reloaded or the game restarts", solo::kFaultLimit,
              solo::kFaultWindow);
         snprintf(g_stoppedText, sizeof g_stoppedText,
-                 "Route Arrows stopped after %d faults (see RouteArrows.log). Reload the plugins or restart the game "
-                 "to start it again.",
+                 "Route Arrows stopped after %d faults (see RouteArrows.log). " ROUTE_AGAIN
+                 " to start it again.",
                  solo::kFaultLimit);
     }
     showNotification(g_stoppedText);
@@ -934,14 +957,20 @@ void soloKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
 // before it runs a plugin's script, so the first frame starts at once: the clock's scale, then the start under the
 // guard, then that frame's work like any other's. It never returns, and keeps nothing with a destructor alive across
 // scriptWait: ViceHook deletes the fiber at a reload without unwinding it.
-void soloMain() {
+// Under PengVIn there is no script: soloBegin and soloFrame are called by its tick (pengvin/route_arrows.cpp).
+void soloBegin() {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     g_qpcToSec = 1.0 / double(freq.QuadPart);
     Piece start{"start", soloStart, false};
     if (guarded(start) || start.threw) soloFaultStop(true);
+}
+#if !ROUTE_PENGVIN
+void soloMain() {
+    soloBegin();
     for (;;) {
         soloFrame();
         scriptWait(0);
     }
 }
+#endif

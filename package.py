@@ -1,4 +1,4 @@
-"""Packs a release of Route Arrows into build/release-<version>/, after ./build.sh.
+"""Packs a release of Route Arrows into build/release-<version>/, after ./build.sh and pengvin/build.sh.
 
 Run it as `python3 -I package.py`. It needs Python 3 and nothing else, and writes only under build/:
 
@@ -6,7 +6,8 @@ Run it as `python3 -I package.py`. It needs Python 3 and nothing else, and write
 - RouteArrows-<version>-with-ViceHook.zip: the same, with the official ViceHook.dll of the release pinned below,
   unchanged, and ViceHook's LICENSE and NOTICE.md. Every name in it is its own, so that unzipping it into a mods
   folder writes over nothing but an older copy of itself.
-- SHA256SUMS.txt: the checksums of the two zips, of RouteArrows.asi and of ViceHook.dll.
+- RouteArrows-<version>-PengVIn.zip: the PengVIn mod's folder, route-arrows/, with this README.md in it.
+- SHA256SUMS.txt: the checksums of the three zips, of RouteArrows.asi and of ViceHook.dll.
 
 The ViceHook release zip is downloaded once into build/vicehook/, and used only after its sha256 was checked. The
 same input gives the same bytes.
@@ -28,7 +29,7 @@ VICEHOOK_URL = "https://github.com/0x000NULL/vicehook/releases/download/v0.14.0/
 VICEHOOK_ZIP_SHA256 = "c49565a51da332bc838ce322700faa8c8259f4898b311d6ed2ce27e52a61a6f4"
 VICEHOOK_DLL_SHA256 = "db1dd0e7248a0ffa6cf22029a7b07bd73363ca6309f4d92b6ab5569efecaf8bc"
 
-ZIP_DATE = (2026, 12, 17, 0, 0, 0)  # every member's date, so that two runs give the same bytes
+ZIP_DATE = (2026, 12, 28, 0, 0, 0)  # every member's date, so that two runs give the same bytes
 DOWNLOAD_TIMEOUT = 60  # seconds the download may wait for data
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -93,7 +94,7 @@ def vicehook_files():
 
 
 def make_zip(members):
-    """A flat zip of (name, bytes) in the given order: fixed date, deflate 9, mode 0644, no extra fields."""
+    """A zip of (name, bytes) in the given order: fixed date, deflate 9, mode 0644, no extra fields."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         for name, data in members:
@@ -119,6 +120,12 @@ def main():
     for name, text in (("README.md", readme), ("THIRD-PARTY-NOTICES.txt", notices)):
         if f"ViceHook {VICEHOOK_VERSION}".encode() not in text:
             sys.exit(f"{name} does not name ViceHook {VICEHOOK_VERSION}, the release this script packs")
+    try:
+        mod, about = read("build/pengvin/route-arrows/RouteArrows.so"), read("pengvin/mod.toml")
+    except FileNotFoundError:
+        sys.exit("build/pengvin/route-arrows/RouteArrows.so is missing: run pengvin/build.sh first")
+    if version.encode() + b"\0" not in mod or f'version = "{version}"'.encode() not in about:
+        sys.exit(f"the PengVIn mod is not version {version}, the one in route_probe.cpp: run pengvin/build.sh first")
     dll, vh_licence, vh_notice = vicehook_files()
 
     plain = make_zip([("RouteArrows.asi", asi), ("README.md", readme), ("LICENSE", licence),
@@ -126,7 +133,11 @@ def main():
     full = make_zip([("RouteArrows.asi", asi), ("ViceHook.dll", dll), ("ViceHook-LICENSE.txt", vh_licence),
                      ("ViceHook-NOTICE.md", vh_notice), ("RouteArrows-README.md", readme),
                      ("RouteArrows-LICENSE.txt", licence), ("RouteArrows-THIRD-PARTY-NOTICES.txt", notices)])
-    zips = ((f"RouteArrows-{version}.zip", plain), (f"RouteArrows-{version}-with-ViceHook.zip", full))
+    pengvin = make_zip([("route-arrows/" + name, data) for name, data in (
+        ("RouteArrows.so", mod), ("mod.toml", about), ("README.md", readme), ("LICENSE", licence),
+        ("THIRD-PARTY-NOTICES.txt", notices))])
+    zips = ((f"RouteArrows-{version}.zip", plain), (f"RouteArrows-{version}-with-ViceHook.zip", full),
+            (f"RouteArrows-{version}-PengVIn.zip", pengvin))
     sums = "".join(f"{sha256(d)}  {n}\n" for n, d in zips + (("RouteArrows.asi", asi), ("ViceHook.dll", dll)))
 
     out = os.path.join("build", f"release-{version}")

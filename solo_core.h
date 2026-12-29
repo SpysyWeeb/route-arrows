@@ -29,12 +29,9 @@ inline const KindNames kKindNames[kRouteKinds] = {
 inline bool kindValid(int kind) { return kind >= 0 && kind < kRouteKinds; }
 
 // ---- the rows' values ---------------------------------------------------------------------------------------------------
-// The Lane Changes row's choices, in its order: what the arrows do when the car changes lanes. Lead Me Back bends the
-// line of arrows towards the car over the stretch nearest it, so that the first few lead from it onto the route
-// (probe::nudgeStep, probe::nudgeLine); with each of the first two the arrows slide as a domino when their line moves
-// (probe::kSlideDomino), with Slow Shift after a wait and slower (probe::kSlideCalm).
-enum LaneChoice { kLaneLead, kLaneQuick, kLaneSlow, kLaneChoices };
-inline const char* const kLaneLabels[kLaneChoices] = {"Lead Me Back", "Quick Shift", "Slow Shift"};
+// The Lane Changes row's choices, in its order: how the arrows move over when the route does (line::kMovements).
+enum LaneChoice { kLaneWave, kLaneSmooth, kLaneQuick, kLaneChoices };
+inline const char* const kLaneLabels[kLaneChoices] = {"Wave", "Smooth", "Quick"};
 // The Pulse row's choices, in its order (probe::Wave). Follows Music runs the wave in time with the music's beat
 // (probe::waveToBeat), and as Follows Speed while there is none.
 enum PulseChoice { kPulseOff, kPulseSteady, kPulseSpeed, kPulseMusic, kPulseChoices };
@@ -47,18 +44,33 @@ struct Settings {
     bool arrows = true;                       // Show Arrows
     int colour = 0;                           // Colour: an index into probe::kIconPresets, Route Blue first
     float size = probe::kChevronSizeDefault;  // Size
+    float thickness = 1.f;                    // Thickness: times the game's own
+    int transparency = 0;                     // Transparency: percent
     int tilt = 0;                             // Tilt: degrees the arrows lean back, tip up
     int pulse = kPulseMusic;                  // Pulse: a PulseChoice
     int reach = probe::kArrowReachDefault;    // Draw Distance: metres along the route
     int spacing = 5;                          // Spacing: metres along the route
-    int lane = kLaneLead;                     // Lane Changes: a LaneChoice
+    int wider = 0;                            // Wider On Straights: times the spacing (0: off)
+    bool turnsOnly = false;                   // Only At Turns
+    bool lead = true;                         // Lead Me Back
+    int lane = kLaneWave;                     // Lane Changes: a LaneChoice
     int hintsWithin = probe::kNearWithinDefault;  // Route Preview: metres (0: off)
     bool vehicleOnly = true;                      // Only In A Vehicle
     int stoppedAfter = probe::kIdleAfterDefault;  // Fade When Stopped: seconds (0: off)
 };
 // The rows' steps: what one press changes.
-constexpr float kSizeStep = 0.5f;
-constexpr int kReachStep = 10, kSpacingStep = 1, kTiltStep = 5, kHintsStep = 10, kStoppedStep = 2;
+constexpr float kSizeStep = 0.5f, kThickStep = 0.25f;
+constexpr int kReachStep = 10, kSpacingStep = 1, kTiltStep = 5, kHintsStep = 10, kStoppedStep = 2, kSeeThroughStep = 10,
+              kWiderStep = 1;
+// The ranges that only the menu and the setters know (the others are probe_core.h's). Transparency ends where the
+// arrows can still be seen, and Thickness where they do not hide the road.
+constexpr int kSpacingMost = 30, kSeeThroughMost = 80, kWiderLeast = 2, kWiderMost = 6;
+constexpr float kThickLeast = 0.25f, kThickMost = 4.f;
+// How far ahead the arrows reach, metres: the Draw Distance row's. With an arrow at every place, only as far as the
+// game's chevrons go at the Spacing row's; with gaps on purpose the places say nothing about how many arrows there are.
+inline int reachOf(const Settings& s) {
+    return s.wider || s.turnsOnly ? s.reach : probe::arrowReach(s.reach, s.spacing);
+}
 
 // ---- the rows -----------------------------------------------------------------------------------------------------------
 // The rows, the same in each arrow tab, in its order; their labels are RouteArrows.ini's keys. A row's value is kept
@@ -66,9 +78,10 @@ constexpr int kReachStep = 10, kSpacingStep = 1, kTiltStep = 5, kHintsStep = 10,
 // value, and a number with an Off's (kNumberOff) is Off, its 1 the least value. Stepping, clamping and wrapping are
 // then exact, a value can never lie between two steps, and the menu, the ini and the setters all speak of the same
 // thing. Every range, step, choice and default in the table comes from the arrows' own constants (probe_core.h), the
-// steps above and Settings, never typed again.
-enum RowId { kRowArrows, kRowColour, kRowSize, kRowTilt, kRowPulse, kRowDistance, kRowSpacing, kRowLane, kRowHints,
-             kRowVehicleOnly, kRowFadeStopped, kRowCount };
+// steps and ranges above and Settings, never typed again.
+enum RowId { kRowArrows, kRowColour, kRowSize, kRowThickness, kRowTransparency, kRowTilt, kRowPulse, kRowDistance,
+             kRowSpacing, kRowWider, kRowTurnsOnly, kRowLead, kRowLane, kRowHints, kRowVehicleOnly, kRowFadeStopped,
+             kRowCount };
 enum RowKind { kSwitch, kList, kNumber, kNumberOff };
 enum Section { kSecTop, kSecLook, kSecWhere, kSecWhen };
 struct Row {
@@ -79,7 +92,7 @@ struct Row {
     int def;             // the default's position, every kind's but where rowDefault says otherwise
     double lo, step;     // a number's least value (at position 0; 1 for kNumberOff), and from one position to the next
     int decimals;        // a number's decimals as shown and written
-    const char* unit;    // what the menu shows after a number: "", " m", the degree sign
+    const char* unit;    // what the menu shows after a number: "", "x", "%", " m", the degree sign
     const char* note;    // the ini's comment for it
 };
 
@@ -93,6 +106,7 @@ constexpr int positionsIn(double lo, double most, double step) { return position
 // The same for a number with an Off (kNumberOff), whose position 0 is Off: its values come one position later.
 constexpr int positionOfOn(double value, double lo, double step) { return positionOf(value, lo, step) + 1; }
 constexpr int positionsWithOff(double lo, double most, double step) { return positionsIn(lo, most, step) + 1; }
+static_assert(Settings{}.wider == 0, "the Wider On Straights row starts at Off, position 0");
 
 // Switches and lists count their positions from 0 in steps of 1, so that rowNumber gives their position.
 inline const Row kRows[kRowCount] = {
@@ -103,6 +117,12 @@ inline const Row kRows[kRowCount] = {
     {"Size", kNumber, kSecLook, positionsIn(probe::kChevronSizeLeast, probe::kChevronSizeMost, kSizeStep),
      positionOf(Settings{}.size, probe::kChevronSizeLeast, kSizeStep), probe::kChevronSizeLeast, kSizeStep, 1, "",
      "How big each arrow is: 1.0 to 5.0 in steps of 0.5."},
+    {"Thickness", kNumber, kSecLook, positionsIn(kThickLeast, kThickMost, kThickStep),
+     positionOf(Settings{}.thickness, kThickLeast, kThickStep), kThickLeast, kThickStep, 2, "x",
+     "How thick each arrow is, apart from its size: 0.25 to 4.00 in steps of 0.25. 1.00 is how the game makes them."},
+    {"Transparency", kNumber, kSecLook, positionsIn(0, kSeeThroughMost, kSeeThroughStep),
+     positionOf(Settings{}.transparency, 0, kSeeThroughStep), 0, kSeeThroughStep, 0, "%",
+     "How see-through the arrows are, in percent: 0 to 80 in steps of 10. 0 is solid."},
     {"Tilt", kNumber, kSecLook, positionsIn(kTiltLeast, probe::kChevronTiltMost, kTiltStep),
      positionOf(Settings{}.tilt, kTiltLeast, kTiltStep), kTiltLeast, kTiltStep, 0, "\xC2\xB0",
      "How far the arrows lean back towards you, in degrees: 0 to 80 in steps of 5."},
@@ -111,11 +131,18 @@ inline const Row kRows[kRowCount] = {
     {"Draw Distance", kNumber, kSecWhere, positionsIn(probe::kArrowReachLeast, probe::kArrowReachMost, kReachStep),
      positionOf(Settings{}.reach, probe::kArrowReachLeast, kReachStep), probe::kArrowReachLeast, kReachStep, 0, " m",
      "How far ahead the arrows reach, in metres: 50 to 600 in steps of 10."},
-    {"Spacing", kNumber, kSecWhere, positionsIn(probe::kArrowSpacingLeast, probe::kArrowSpacingMost, kSpacingStep),
+    {"Spacing", kNumber, kSecWhere, positionsIn(probe::kArrowSpacingLeast, kSpacingMost, kSpacingStep),
      positionOf(Settings{}.spacing, probe::kArrowSpacingLeast, kSpacingStep), probe::kArrowSpacingLeast, kSpacingStep,
-     0, " m", "The gap between two arrows, in metres: 3 to 10."},
+     0, " m", "The gap between two arrows, in metres: 3 to 30."},
+    {"Wider On Straights", kNumberOff, kSecWhere, positionsWithOff(kWiderLeast, kWiderMost, kWiderStep), 0, kWiderLeast,
+     kWiderStep, 0, "x",
+     "On straights the gap between two arrows is so many times wider than in curves: Off, or 2 to 6 times."},
+    {"Only At Turns", kSwitch, kSecWhere, 2, Settings{}.turnsOnly, 0, 1, 0, "",
+     "Shows the arrows only around turns of 45 degrees or more, and where a route starts. On or Off."},
+    {"Lead Me Back", kSwitch, kSecWhere, 2, Settings{}.lead, 0, 1, 0, "",
+     "The first arrows start in front of you and lead back to the route. On or Off."},
     {"Lane Changes", kList, kSecWhere, kLaneChoices, Settings{}.lane, 0, 1, 0, "",
-     "What the arrows do when you change lanes: Lead Me Back, Quick Shift or Slow Shift."},
+     "How the arrows move over when you change lanes: Wave, one after another; Smooth, together; Quick, almost at once."},
     {"Route Preview", kNumberOff, kSecWhere,
      positionsWithOff(probe::kNearWithinLeast, probe::kNearWithinMost, kHintsStep),
      positionOfOn(Settings{}.hintsWithin, probe::kNearWithinLeast, kHintsStep), probe::kNearWithinLeast, kHintsStep, 0,
@@ -135,14 +162,18 @@ inline const Row kRows[kRowCount] = {
 // label wherever the file names a row; a list's old choice is read under its own row only.
 struct OldKey { const char* was; int row; };
 inline const OldKey kOldKeys[] = {{"Distance", kRowDistance}, {"Nearby Route Hints", kRowHints}};
-struct OldValue { int row; const char* was; int pos; };
+// lead: the position of the row Lead Me Back that goes with it, or -1: up to 0.9.2 the row Lane Changes said both.
+struct OldValue { int row; const char* was; int pos; int lead = -1; };
 inline const OldValue kOldValues[] = {
     {kRowPulse, "Matches Your Speed", kPulseMusic},  // the default before: the new default takes its place
     {kRowPulse, "Constant", kPulseSteady},
     {kRowPulse, "Matches The Music", kPulseMusic},
-    {kRowLane, "Nudge Me Over", kLaneLead},
-    {kRowLane, "Follow The Route", kLaneQuick},
-    {kRowLane, "Calm", kLaneSlow},
+    {kRowLane, "Lead Me Back", kLaneWave, 1},
+    {kRowLane, "Nudge Me Over", kLaneWave, 1},
+    {kRowLane, "Quick Shift", kLaneQuick, 0},
+    {kRowLane, "Follow The Route", kLaneQuick, 0},
+    {kRowLane, "Slow Shift", kLaneSmooth, 0},
+    {kRowLane, "Calm", kLaneSmooth, 0},
     {kRowColour, "Route", 0},
 };
 // The Pulse row's default before: it now means another choice, so a line read by it gets a note that says so.
@@ -247,13 +278,15 @@ inline bool parseValueN(int row, const char* s, size_t n, int* pos, bool* exact,
     const Row& r = kRows[row];
     bool onStep = true;
     // A number with an Off takes a switch's words first: Off and its words are Off, On and its words the default (an
-    // ini written while the row was a switch holds On or Off, and On means what it did then).
+    // ini written while the row was a switch holds On or Off, and On means what it did then). Where the default is Off
+    // itself, On names no value.
     if (r.kind == kNumberOff) {
         int found = -1;
         for (int p = 0; p < 2 && found < 0; ++p)
             if (sameText(s, n, kSwitchLabels[p])) found = p;
         for (const SwitchWord& w : kSwitchWords)
             if (found < 0 && sameText(s, n, w.word)) found = w.pos;
+        if (found > 0 && !r.def) return false;
         if (found >= 0) {
             *pos = found ? r.def : 0;
             if (exact) *exact = true;
@@ -290,7 +323,8 @@ inline bool parseValueN(int row, const char* s, size_t n, int* pos, bool* exact,
 // The position a text names for a row: false, no value of this row; exact false, a number brought into range or onto a
 // step (to the nearest, a half going up). A switch takes Off, On and the words of kSwitchWords, a list its choices'
 // labels and then its old ones (kOldValues), all in any case; a number is as parseNumber reads it. A number with an
-// Off takes a switch's words (Off, and On for its default) and a number onto its values, never onto Off.
+// Off takes a switch's words (Off, and On for its default, unless that is Off) and a number onto its values, never
+// onto Off.
 inline bool parseValue(int row, const char* text, int* pos, bool* exact) {
     return text && parseValueN(row, text, std::strlen(text), pos, exact);
 }
@@ -324,19 +358,6 @@ inline void defaultSynced(bool synced[kRowCount]) {
 }
 
 // ---- the values in effect -------------------------------------------------------------------------------------------
-// The arrows use the values of the kind of route they follow. When that kind changes, the new kind's values take over,
-// and each row that differs has the effect the player's own change of it would have: another size or spacing lays the
-// arrows again, another tilt poses them anew, another colour sets the chevron kind; the other rows are read from the
-// next tick on. Marks: what such a change has to mark for the tick.
-struct Marks { bool layAgain = false, poseAgain = false, colour = false; };
-inline Marks marksBetween(const Settings& was, const Settings& now) {
-    Marks m;
-    m.layAgain = was.size != now.size || was.spacing != now.spacing;
-    m.poseAgain = was.tilt != now.tilt;
-    m.colour = was.colour != now.colour;
-    return m;
-}
-
 // Whether any kind's Show Arrows is on: the arrows as a whole run while one is, and end when none is.
 inline bool anyArrowsOn(const Settings sets[kRouteKinds]) {
     for (int k = 0; k < kRouteKinds; ++k)
@@ -428,8 +449,13 @@ inline MenuChange menuStep(Menu& m, Nav key) {
 // Windows' virtual-key codes the menu uses: its own keys (Q and E go to the tab before and after), and F11.
 constexpr int kKeyBack = 0x08, kKeyEnter = 0x0D, kKeyEsc = 0x1B, kKeyLeft = 0x25, kKeyUp = 0x26, kKeyRight = 0x27,
               kKeyDown = 0x28, kKeyE = 0x45, kKeyQ = 0x51, kKeyF11 = 0x7A;
-// The menu key unless the ini names another: free under every loader (F7 is darner's, larp's and its forks' own).
+// The menu key unless the ini names another: free under every loader (F7 is darner's, larp's and its forks' own). Under
+// PengVIn F11 and F10 are its own cheat menu's.
+#if ROUTE_PENGVIN
+constexpr int kMenuKeyDefault = 0x78;  // F9
+#else
 constexpr int kMenuKeyDefault = kKeyF11;
+#endif
 constexpr int kKeyCodes = 256;  // codes run from 0 to 0xFF
 
 // The keys the ini takes by name, any case. Any other key it takes by its code, as 0x and one or two hex digits.
@@ -708,10 +734,12 @@ constexpr const char* kSyncedLabel = "Synced Settings";
 constexpr const char* kSyncedNone = "None";  // Synced Settings' value when no row is synced
 constexpr int kNotesMost = 12;
 constexpr size_t kQuoteMost = 40;
-// synced: the rows that are synced (the menu's synced), each with one position in all three kinds. renamed: a line was
-// read by an old name (kOldKeys, kOldValues), so that the file is to be written anew with the present ones.
-struct Ini { int pos[kRouteKinds][kRowCount]; bool synced[kRowCount] = {}; int menuKey = kMenuKeyDefault;
-             bool noticeShown = false; int found = 0; bool renamed = false; std::vector<std::string> notes; };
+// synced: the rows that are synced (the menu's synced), each with one position in all three kinds. named: the rows of
+// which a line in a kind's section says something. renamed: a line was read by an old name (kOldKeys, kOldValues), so
+// that the file is to be written anew with the present ones.
+struct Ini { int pos[kRouteKinds][kRowCount]; bool synced[kRowCount] = {}; bool named[kRowCount] = {};
+             int menuKey = kMenuKeyDefault; bool noticeShown = false; int found = 0; bool renamed = false;
+             std::vector<std::string> notes; };
 // What the plugin starts from when no settings file is read: every kind's rows at their defaults, the rows a first
 // install syncs (defaultSynced), and the rest as Ini{} has it.
 inline Ini defaultIni() {
@@ -730,7 +758,11 @@ constexpr int kIniSettings = kRouteKinds * kRowCount + 3;
 inline const char* const kIniHead[] = {
     "; Route Arrows settings.",
     "; The menu in the game changes them and then writes this file anew: text you add here is not kept.",
+#if ROUTE_PENGVIN
+    "; To change them here, close the game first.",
+#else
     "; To change them here, close the game first, or press ViceHook's plugin reload key (Insert) after you save.",
+#endif
     "; A setting that is missing or makes no sense takes its default.",
     "",
     "; The key that opens and closes the menu: F1 to F12, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock,",
@@ -877,7 +909,9 @@ inline bool parseSyncedN(Ini& ini, int line, const char* s, size_t n, bool synce
 // the later line decides, a wrong value gives its setting's default, and a wrong line never changes another setting.
 // A key and a list's value are also read by their old names (kOldKeys, kOldValues), which sets renamed. Such a line is
 // read rightly, with no note, but for the Pulse row's default before (kOldPulseDefault), which now means the new
-// default: each line that says it gets a note that says so, and is still read rightly. found: the settings whose
+// default: each line that says it gets a note that says so, and is still read rightly. An old value of Lane Changes says
+// what Lead Me Back is in its section too, unless that row has a line there; where the file has none at all, it is synced
+// when Lane Changes is, so that one change still sets it for all three kinds, or none does. found: the settings whose
 // deciding line was read rightly, up to kIniSettings. Then, so that a synced row has one position in all three kinds
 // from the start: where a synced row's three differ, the waypoint's is taken for all three, with a note that names the
 // row. A file without Synced Settings syncs no row, not the rows a first install syncs (defaultSynced): it is an
@@ -888,6 +922,8 @@ inline Ini parseIni(const char* text, size_t n) {
     defaultPositions(ini.pos);
     // By setting: its deciding line was read rightly.
     bool rowRight[kRouteKinds][kRowCount] = {};
+    int leadBefore[kRouteKinds] = {-1, -1, -1};  // what the line of Lane Changes says of Lead Me Back, or -1
+    bool leadNamed[kRouteKinds] = {};            // Lead Me Back has a line of its own
     bool keyRight = false, noticeRight = false, syncedRight = false;
     int kind = -1;          // the section the lines are in: a kind, or -1 before the first header
     bool skipped = false;   // the lines are in a section that is none of the kinds'
@@ -965,6 +1001,7 @@ inline Ini parseIni(const char* text, size_t n) {
             addNote(ini, note);
             continue;
         }
+        ini.named[which] = true;
         const int def = rowDefault(kind, which);
         int pos = def;
         bool exact = false;
@@ -973,6 +1010,8 @@ inline Ini parseIni(const char* text, size_t n) {
         ini.pos[kind][which] = read ? pos : def;
         rowRight[kind][which] = read && exact;
         ini.renamed = ini.renamed || oldValue;
+        if (which == kRowLead) leadNamed[kind] = true;
+        if (which == kRowLane) leadBefore[kind] = oldValue ? oldValue->lead : -1;
         if (oldValue == &kOldPulseDefault) {
             snprintf(note, sizeof note, "line %d: %s = \"%s\" is now %s, the new default (%s is what it was)", line,
                      kRows[which].label, quoted, optionLabel(which, oldValue->pos), optionLabel(which, kPulseSpeed));
@@ -990,6 +1029,13 @@ inline Ini parseIni(const char* text, size_t n) {
     }
     ini.found = int(keyRight) + int(noticeRight) + int(syncedRight);
     for (const auto& rights : rowRight) ini.found += int(std::count(std::begin(rights), std::end(rights), true));
+    const bool leadIsNew = !ini.named[kRowLead];
+    for (int k = 0; k < kRouteKinds; ++k) {
+        if (leadBefore[k] < 0 || leadNamed[k]) continue;
+        ini.pos[k][kRowLead] = leadBefore[k];
+        ini.named[kRowLead] = true;
+        if (leadIsNew) ini.synced[kRowLead] = ini.synced[kRowLane];
+    }
     for (int r = 0; r < kRowCount; ++r) {  // a synced row whose three positions differ takes the waypoint's
         if (!ini.synced[r]) continue;
         const int first = ini.pos[kRouteWaypoint][r];
@@ -1003,6 +1049,14 @@ inline Ini parseIni(const char* text, size_t n) {
         addNote(ini, note);
     }
     return ini;
+}
+
+// The rows of which a file of an earlier version says nothing start synced, as on a first install (syncedByDefault), so
+// that they do not stand apart in a menu whose rows are synced. A file that syncs no row at all is left as it is.
+inline void syncNewRows(Ini& ini) {
+    if (std::none_of(std::begin(ini.synced), std::end(ini.synced), [](bool is) { return is; })) return;
+    for (int r = 0; r < kRowCount; ++r)
+        if (!ini.named[r] && syncedByDefault(r)) ini.synced[r] = true;
 }
 
 // The whole file: kIniHead, Menu Key (the key's name; F11's for a code keyUsable refuses), kIniNotice and the notice's

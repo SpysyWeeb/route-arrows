@@ -1,0 +1,6 @@
+name = "Route Arrows"
+version = "0.10.0"
+author = "SpysyWeeb"
+description = "Lays the game's own chevrons on the road along your GPS route. F9 opens its menu."
+library = "RouteArrows.so"
+abi = "1.9"
