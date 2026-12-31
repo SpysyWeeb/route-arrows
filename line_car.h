@@ -22,6 +22,10 @@ constexpr double kKeep = 16.0;        // m aside: a place farther from the line 
 constexpr double kNearer = 5.0;       // m by which a place found so has to be nearer than the one the car had
 constexpr double kAlike = 3.0;        // m: places no farther aside than the nearest one and this count as alike
 constexpr double kHeadOf = 60.0;      // m: on a new line the car is looked for in the first ones
+constexpr double kCutAside = 3.0;     // m aside, and more: the car may be cutting a corner short...
+constexpr double kCut = 60.0;         // ...of so many metres of road at most...
+constexpr double kCutTurn = 75.0;     // ...in which the road turns by more degrees than this: round a gentler bend the chain runs evenly...
+constexpr double kCutNear = 13.0;     // ...and is taken for behind it from so near on: the chain holds it there
 
 // The car on one line: the point `side` metres to the left of the line at `station` is the car as the line believes in it
 struct Place {
@@ -134,15 +138,16 @@ void feet(const Spine& l, const P3& at, double lo, double hi, F&& f) {
     const auto tell = [&](double s) {
         if (lo <= s && s <= hi) f(s);
     };
-    const double first = ahead(l, 0, at);
+    const int last = l.n - 1, from = static_cast<int>(clamp(lo - l.lo, 0.0, last)), to = static_cast<int>(std::ceil(clamp(hi - l.lo, 0.0, last)));
+    const double first = ahead(l, from, at);
     double here = first;
-    for (int i = 0; i + 1 < l.n; ++i) {
+    for (int i = from; i < to; ++i) {
         const double next = ahead(l, i + 1, at);
         if (here > 0 && next <= 0) tell(l.lo + i + aheadOf(l, i, at).falls());
         here = next;
     }
-    if (first <= 0) tell(l.lo + first);
-    if (here > 0) tell(l.lo + l.n - 1 + here);
+    if (from == 0 && first <= 0) tell(l.lo + first);
+    if (to == last && here > 0) tell(l.lo + last + here);
 }
 
 // the car's place, measured square to the line at this station
@@ -223,6 +228,33 @@ inline Place first(const Spine& l, const P3& at) {
 // the car's own way in this tick: metres along the line
 inline double own(const Place& place, const Motion& motion) { return motion.by.x * place.direction.x + motion.by.y * place.direction.y; }
 
+// The car has driven over the inside of a corner: its bumper is nearer to a road behind the corner, and goes along there, than to the road
+// before it. The car lies square to both. -> out: its place behind the corner
+inline bool cut(const Spine& l, const Place& place, const Moment& now, Place& out) {
+    const double m = std::hypot(now.heading.x, now.heading.y), front = place.station + now.nose;
+    if (std::fabs(place.side) < kCutAside || m == 0) return false;
+    const P2 way = {now.heading.x / m, now.heading.y / m};
+    const P3 bumper = {now.at.x + now.nose * way.x, now.at.y + now.nose * way.y, now.at.z};
+    double least = std::fabs(seenFrom(l, footFrom(l, front, bumper), bumper).side);
+    Place nearest;
+    bool any = false;
+    feet(l, bumper, front, std::min(place.station + kCut, double(l.hi())), [&](double s) {
+        const Place p = seenFrom(l, s, bumper);
+        if (!p.level || !(std::fabs(p.side) < least) || way.x * p.direction.x + way.y * p.direction.y <= 0) return;
+        least = std::fabs(p.side);
+        nearest = p;
+        any = true;
+    });
+    if (!any) return false;
+    any = false;
+    feet(l, now.at, nearest.station - 2 * now.nose, nearest.station + now.nose, [&](double s) {
+        if (s <= front || (any && std::fabs(s - nearest.station) >= std::fabs(out.station - nearest.station))) return;
+        out = seenFrom(l, s, now.at);
+        any = true;
+    });
+    return any && out.level && std::fabs(out.side) <= kCutNear && std::fabs(turn(place.direction, out.direction)) > kCutTurn;
+}
+
 // the car on the newest line, kept from tick to tick
 struct OnLine {
     const Motion* motion;
@@ -259,7 +291,7 @@ struct OnLine {
 
     // Once a tick, after the motion's and before the read is judged. begins: the station of the game's first point. waits: a read of another
     // road is held out. -> foundAgain, stepped or nothing
-    What step(const Spine& l, double begins, bool waits) {
+    What step(const Spine& l, double begins, bool waits, const Moment& now) {
         const Place last = place;
         place = was = numbered(follow(l, last, *motion));
         What what = What::nothing;
@@ -274,6 +306,10 @@ struct OnLine {
         if (what == What::nothing && place.waits >= kStands - 1e-9) {
             what = What::stepped;
             place = numbered(found(l, place, *motion));
+        }
+        if (what == What::nothing && cut(l, place, now, p)) {
+            what = What::foundAgain;
+            place = numbered(p);
         }
         if (what == What::foundAgain) wasTracked = false;
         return what;

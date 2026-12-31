@@ -43,7 +43,7 @@ struct ArrowNow {                // an arrow as it is now
 struct Booked {                  // a change that was booked in this tick
     bool there;
     double from, way, pay;       // the station where its front began; the largest way, m; the seconds each arrow takes
-    bool moved;                  // a move of the route, not a step of the lead alone
+    bool moved;                  // a move of the route, not a step of the chain alone
 };
 // A held tick sets only `held`, `full`, the news and `booked`; all else is still that of the tick before, the counts of a tick too.
 struct Outputs {
@@ -56,7 +56,7 @@ struct Outputs {
     double presence;             // how much of it is shown
     bool hidden;                 // it is not, and is not on its way back
     Why why;                     // why it is hidden or goes
-    double share;                // how much of the lead the car has
+    double apart;                // m: how far beside the line the chain is hooked to the car, 0: it is not
     bool tracked, level, hurries, wet, waits;
     int32_t lane, lo, hi, gen, lines, changes;
     int32_t made, waiting;       // arrows made in this tick; places that have none yet
@@ -120,6 +120,7 @@ struct State {
     Wanted wanted;
     Law law;
     Roster roster;
+    Walls walls;
     Heights heights;
     Wave wave;
     Drawer drawer;
@@ -141,6 +142,7 @@ bool start(State& s, Outputs& out, Icons& icons) {
     s.wanted.start();
     s.law.start(&s.pool);
     s.roster.start(&s.tables);
+    s.walls.start();
     s.heights.start();
     s.wave.start();
     s.drawer.start();
@@ -154,7 +156,7 @@ bool start(State& s, Outputs& out, Icons& icons) {
 }
 
 // The bends, the row of arrows, the lines in use, the places and the wave. more: so many metres beyond the reach the road is looked at
-inline void lay(State& s, const Moment& now, const Inputs& in, double more, GroundPort ground) {
+inline void lay(State& s, const Moment& now, const Inputs& in, double more, GroundPort ground, WallPort feel) {
     const Line& line = s.keeper.line;
     const Rows& rows = in.rows[line.kind];
     const double station = s.on.place.station;
@@ -163,6 +165,7 @@ inline void lay(State& s, const Moment& now, const Inputs& in, double more, Grou
             s.law.begin(line.shown, s.on.place);
             s.roster.anew(line.id);
             s.bends.anew(station + kBendStart);
+            s.walls.start();
         } else if (n.what == What::newTail) {
             s.roster.tail(n.sx);
             s.bends.tail(n.sx);
@@ -170,15 +173,24 @@ inline void lay(State& s, const Moment& now, const Inputs& in, double more, Grou
     }
     const Shown& shown = s.pool[line.shown];
     s.bends.tick(now.t, rows, shown, station, in.reach + more);
-    s.roster.tick(now, s.bends, station, shown.lo, std::min(station + in.reach, double(shown.final)), shown.final, in.icons, s.drawer.refused);
+    s.roster.tick(now, s.bends, station, s.law.gap, shown.lo, std::min(station + in.reach, double(shown.final)), shown.final, in.icons, s.drawer.refused);
     s.law.tick(now, line.shown, s.on, s.keeper.news, rows.lead, rows.lane, in.reach, s.roster.row);
     s.on.wasTracked = s.law.onRoad.tracked;
+    if (s.law.fades > -kNoLimit) s.roster.anew(s.law.fades, now.t);
     for (const int i : s.roster.order) {
         Arrow& a = s.roster.arrows[i];
         if (a.leaves) continue;
         const Lies pose = s.law.pose(a.station);
         a.point = planted(kBareBirths) && a.born == now.t ? shown.spine().at(a.station) : pose.at;
         a.way = pose.way;
+    }
+    s.walls.tick(now, s.law, station, rows.size, feel);
+    for (const int i : s.roster.order) {
+        Arrow& a = s.roster.arrows[i];
+        if (a.leaves) continue;
+        const Lies lies = s.walls.lay(a.station, {a.point, a.way});
+        a.laid = lies.at;
+        a.aims = lies.way;
     }
     if (!s.wanted.hidden(now.t)) s.heights.tick(now, s.roster, s.law, ground);
     s.wave.tick(now, station, rows, s.bends, in.beat);
@@ -193,7 +205,7 @@ void draw(State& s, const Moment& now, const Rows& rows, Icons& icons) {
         const OnGround on = s.heights.shown(i, a);
         const bool due = !a.leaves && s.wave.due(i, a);
         s.drawer.arrows.add({i, a.id, a.station, a.leaves, due && rows.pulse != kPulseOff, a.step,
-                             {{a.point.x, a.point.y, on.z}, a.way, on.along, on.across, rows.size, rows.tilt, rows.thickness}});
+                             {{a.laid.x, a.laid.y, on.z}, a.aims, on.along, on.across, rows.size, rows.tilt, rows.thickness}});
     }
     s.drawer.tick(now.t, s.wanted.presence(now.t), 1.0 - rows.transparency / 100.0, icons);
 }
@@ -215,7 +227,7 @@ inline void show(const State& s, const Moment& now, Outputs& out) {
     out.why = s.wanted.why;
     out.slot = s.keeper.slot;
     out.news = s.keeper.news;
-    out.share = law.there ? law.lines[law.lines.n - 1].lead.share : 0.0;
+    out.apart = law.there ? law.lines[law.lines.n - 1].lead.apart : 0.0;
     out.tracked = law.track.tracked;
     out.hurries = law.hurries.n;
     out.wet = law.wet;
@@ -245,12 +257,13 @@ inline void show(const State& s, const Moment& now, Outputs& out) {
     out.arrows.n = 0;
     for (const int i : r.order) {
         const Arrow& a = r.arrows[i];
-        out.arrows.add({a.id, a.line, a.gen, a.k, a.leaves, a.step, a.showed, a.point, a.way, s.heights.shown(i, a)});
+        out.arrows.add({a.id, a.line, a.gen, a.k, a.leaves, a.step, a.showed, a.laid, a.aims, s.heights.shown(i, a)});
     }
 }
 
+// feel: null where the game cannot tell of walls; then the arrows lie as the law says
 template <class Icons>
-void tick(State& s, const Inputs& in, Outputs& out, GroundPort ground, Icons& icons) {
+void tick(State& s, const Inputs& in, Outputs& out, GroundPort ground, Icons& icons, WallPort feel = nullptr) {
     Moment now;
     s.tables.full = 0;
     out.news.n = 0;
@@ -268,7 +281,7 @@ void tick(State& s, const Inputs& in, Outputs& out, GroundPort ground, Icons& ic
         s.wanted.tick(now, stateOf(s.keeper), rows, in.resumed, s.wanted.isNew(s.keeper), in.touched);
         s.heights.probes = 0;
         if (s.keeper.there) {
-            lay(s, now, in, more, ground);
+            lay(s, now, in, more, ground, feel);
         } else {
             s.law.drop();
             s.roster.drop();
@@ -289,18 +302,20 @@ void stop(State& s, Icons& icons) { s.drawer.stop(icons); }
 // build. What it finds it says once in kTripEvery seconds at most.
 //     tick      an arrow moved in the tick of a change by more than the change leaves it: the law is run once more from the last tick, at the
 //               same time and with the same car, but without the news, save that the car was found again. (Where road was put before a line in
-//               use, atJoint() takes off what that turns)
-//     across    two neighbours lie apart across their two directions, by the metre of road, more than the bare roads in use do there. (Neighbours:
-//               they lie as far apart as two arrows of a straight, or less. With gaps on purpose it is not asked where they lie over kTripApart
-//               apart, or a road in use turns by over kTripCorner between the two: there two points and a mean direction say nothing)
+//               use, atJoint() takes off what that turns. Not on the chain where only one of the two lets the car go: there they lie still)
+//     across    two neighbours lie apart across their two directions, by the metre of road, more than the bare roads in use do there, and more than
+//               one bend from the one direction to the other explains. (Neighbours: they lie as far apart as two arrows of a straight, or less. It
+//               is not asked behind the bumper of a car that the chain is hooked to: they are on their way out beside it. Nor, with gaps on
+//               purpose, where they lie over kTripApart apart, or a road in use turns by over kTripCorner between the two: there two points and a
+//               mean direction say nothing)
 //     steep     they stand steeper than on every whole line in use
 //     outside   an arrow lies beside all of the lines in use
-//     inside    an arrow was made between two that were there, or given up between the car and the row's end, without a new road. (One beyond
-//               the end of the known road goes when that road gets longer; and with gaps on purpose one may be made where the bends say something
-//               else than before: beyond a new tail, or in road that was put before the first point)
+//     inside    an arrow was made between two that were there, or given up between the car and the row's end, without a new road,
+//               or a car taken up or let go. (One beyond the end of the known road goes when that road gets longer; and with gaps on purpose one
+//               may be made where the bends say something else than before: beyond a new tail, or in road that was put before the first point)
 //     many      too many arrows made, or probes, in a tick
 constexpr double kTripTick = 0.02, kTripOutside = 0.10;                                       // m
-constexpr double kTripAcross = 0.15, kTripAcrossSea = 0.17;                                   // m a metre
+constexpr double kTripAcross = 0.22;                                                          // m a metre
 constexpr double kTripSteep = 0.15, kTripSteepSea = 0.30;                                     // m a metre
 constexpr double kTripApart = 30.0;                                                           // m, the widest Spacing
 constexpr double kTripCorner = 45.0;                                                          // degrees
@@ -314,7 +329,7 @@ inline double across(const Lies& a, const Lies& b, double metres) {
 }
 
 // When road is put before the first station of a line in use (beside()), the direction there comes from both sides from then on and no longer
-// from one, and what the lead has aside there turns with it. That is no break, and it is once. -> m that an arrow at station s may have moved
+// from one, and what the chain has aside there turns with it. That is no break, and it is once. -> m that an arrow at station s may have moved
 // by it: only less than a metre beyond such a station, and only in the tick in which the road was put there. was: the law without the news
 inline double atJoint(const Pool& pool, const Law& was, const Law& is, double s) {
     double out = 0.0;
@@ -340,7 +355,7 @@ inline Trip watch(State& s, const Outputs& out) {
     const Moment& now = s.keeper.now;
     const NewsList& news = s.keeper.news;
     const Shown& shown = s.pool[s.keeper.line.shown];
-    const double front = s.on.place.station + now.nose, passing = s.on.place.station + now.goneAt, spacing = roster.row.spacing;
+    const double front = s.on.place.station + now.nose, spacing = roster.row.spacing;
     const News* const tail = news.find(What::newTail);
     const double sx = tail ? tail->sx : std::numeric_limits<double>::infinity();  // (beyond it lies another road)
     const double known = shown.final > w.end ? w.end : std::numeric_limits<double>::infinity();
@@ -357,19 +372,16 @@ inline Trip watch(State& s, const Outputs& out) {
     // the tick of a change
     const bool changed = law.booked || s.on.place.serial != s.on.was.serial || tail || news.find(What::sameRoad) || news.find(What::turns);
     if (changed && !fresh && w.before.there) {
-        bool still = false;
-        for (int n = 0; n < law.lines.n - 1; ++n) still = still || law.lines[n].lead.still;
-        if (still && !law.track.tracked)  // (the car was let go in this tick: that the old leads stand still from here on is no step)
-            for (Whole& l : w.before.lines) l.lead.still = true;
         OnLine on = s.on;
         on.place = on.was;
         NewsList none;
         none.n = 0;
         if (news.find(What::foundAgain)) none.tell(What::foundAgain);  // (the older lines do not follow the car through its leap)
         w.before.tick(now, w.before.seen, on, none, w.before.lead, w.before.lane, law.reach, law.row, true);
+        const double still = w.before.still != law.still ? std::max(w.before.over(), law.over()) : -kNoLimit;
         for (const int i : roster.order) {
             const Arrow& a = roster.arrows[i];
-            if (!wasThere(i) || a.station > sx) continue;
+            if (!wasThere(i) || a.station > sx || a.station <= std::max(w.before.fades, still)) continue;
             const double by = std::min(dist(a.point, w.before.at(a.station)), dist(a.point, w.last[i].point));  // (one that stands still has not stepped)
             say(Bound::tick, by - atJoint(s.pool, w.before, law, a.station), kTripTick, a.k);
         }
@@ -381,11 +393,13 @@ inline Trip watch(State& s, const Outputs& out) {
         double side, sides[kLinesMost];   // to the left of the newest road
         Lies bare[kLinesMost];            // the roads themselves
     };
-    const double acrossMost = w.wet ? kTripAcrossSea : kTripAcross;
     const double steepMost = w.wet ? kTripSteepSea : kTripSteep;
     const Arrow* row[kPlacesMost] = {};
     for (const int i : roster.order)
         if (const Arrow& a = roster.arrows[i]; !a.leaves) row[a.k - roster.row.lo] = &a;
+    double bumper = -std::numeric_limits<double>::infinity();
+    for (const Whole& l : law.lines)
+        if (l.lead.chain.n) bumper = std::max(bumper, l.lead.front);
     Beside pair[2];
     Beside *last = &pair[0], *here = &pair[1];
     last->arrow = nullptr;
@@ -416,8 +430,9 @@ inline Trip watch(State& s, const Outputs& out) {
                 corner = std::max(corner, across(last->bare[n], here->bare[n], metres));
                 turns = std::max(turns, std::fabs(turn(last->bare[n].way, here->bare[n].way)));
             }
-            if (metres <= kTripApart && (turns <= kTripCorner || (bends.every == 1 && !bends.turnsOnly)))
-                say(Bound::across, across({last->arrow->point, last->arrow->way}, {a.point, a.way}, metres) - corner, acrossMost, a.k);
+            const double bend = std::sin(std::fabs(turn(last->arrow->way, a.way)) * kPi / 360) * dist(last->arrow->point, a.point) / metres;
+            if (last->arrow->station >= bumper && metres <= kTripApart && (turns <= kTripCorner || (bends.every == 1 && !bends.turnsOnly)))
+                say(Bound::across, across({last->arrow->point, last->arrow->way}, {a.point, a.way}, metres) - std::max(corner, bend), kTripAcross, a.k);
             const auto slope = [&](int n) { return (n < 0 ? here->side - last->side : here->sides[n] - last->sides[n]) / metres; };
             say(Bound::steep, span(law.lines.n, slope), steepMost, a.k);
         }
@@ -445,7 +460,7 @@ inline Trip watch(State& s, const Outputs& out) {
             say(Bound::inside, 1, 0, a.k);
     if (!roster.waiting) w.fills = false;
     for (int i = 0; i < kRecordsMost; ++i)
-        if (const double at = w.last[i].station; w.last[i].id && !wasThere(i) && !fresh && std::max(passing, double(shown.lo)) < at &&
+        if (const double at = w.last[i].station; w.last[i].id && !wasThere(i) && !fresh && std::max({roster.begins, double(shown.lo), law.fades}) < at &&
                                                  at <= std::min({sx, known, roster.row.hi * spacing}))
             say(Bound::inside, 1, 0, static_cast<int>(std::lround(at / spacing)));
     say(Bound::many, roster.made, kTripMade, 0);

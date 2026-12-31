@@ -222,6 +222,20 @@ inline bool beatSound(const Beat& b) {
     return b.toNext >= 0 && b.toNext <= 1.1 * 60.0 / b.bpm && b.inBar >= 1 && b.inBar <= 4;
 }
 
+// Whether the beat runs. When the radio goes off the game can leave the last beat standing and still hold it current
+// (read from the running game: 130 a minute and 0.3696 s to the next one, for six seconds). The wave would then move
+// with the car and not by itself. A beat that is read unchanged for kBeatStands is none, until it changes again. Of
+// the time between two reads kBeatReadMost counts, so that a pause does not make a beat stand.
+constexpr double kBeatStands = 0.25, kBeatReadMost = 0.1;  // seconds
+struct BeatPace { Beat last; double stood = 0, at = -1; };  // at: when it was read last (-1: never)
+inline bool beatRuns(BeatPace& p, const Beat& b, double now) {
+    const bool same = p.at >= 0 && b.toNext == p.last.toNext && b.bpm == p.last.bpm && b.inBar == p.last.inBar;
+    p.stood = same ? p.stood + std::min(std::max(now - p.at, 0.0), kBeatReadMost) : 0;
+    p.last = b;
+    p.at = now;
+    return p.stood < kBeatStands;
+}
+
 // The beats one period of the wave lasts: 1 where a beat lasts kBeatPeriodLeast or more, else 2 where two do, else 4.
 // So the period is 0.6 to 1.5 s at every tempo within the bounds: a wave a beat up to 100 beats a minute, one every
 // second beat up to 200, one a bar above.

@@ -31,7 +31,7 @@ namespace line {
 enum Mistake {
     kSound,
     // the records find these
-    kWideOf8, kStepsAtOnce, kKneeTo4, kLeadUnbooked, kToldToAll, kFarthestFirst, kProductOfRamps, kRouteUntold, kNoProbeCap,
+    kWideOf8, kStepsAtOnce, kCalmer, kLeadUnbooked, kToldToAll, kFarthestFirst, kProductOfRamps, kRouteUntold, kNoProbeCap,
     // the tripwire finds these, and kLeadUnbooked
     kTurnUnbooked, kFirst40AtOnce, kOldestThrown, kBareBirths, kSharesAdded, kFirstCopyAgain, kCutAtTheCar, kTailTakesAll,
     // the first and the last the tripwire, the second the records, the third both
@@ -330,11 +330,6 @@ struct Spine {
 inline bool onThisLevel(double carZ, double routeZ) {
     const double over = carZ - kCarOver - routeZ;
     return (-kLevelDown <= over && over <= kLevelUp) || std::fabs(routeZ - kSea) <= kSeaOff;
-}
-
-// radians a metre at station s, a bend to the left positive: the mean over 3 m to both sides
-inline double curvature(const Spine& spine, double s) {
-    return turn(spine.dir(s - 3), spine.dir(s + 3)) * (kPi / 180.0) / std::max(dist(spine.at(s - 3), spine.at(s + 3)), kRepeat);
 }
 
 // ---- a line as it is shown, and the pool of them -----------------------------------------------------------------------
@@ -1085,7 +1080,7 @@ struct Keeper {
         news.n = 0;
         landed = now.airborne ? 0.0 : landed + now.dt;
         if (there) {
-            const What what = car->step(spine(), line.at[line.first].s, held.on);
+            const What what = car->step(spine(), line.at[line.first].s, held.on, now);
             if (what != What::nothing) news.tell(what);
         }
         tables->use(kReadTable, route.n);

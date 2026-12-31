@@ -4,7 +4,7 @@ A plugin for GTA VI that lays the game's own race arrows on the road along your 
 without watching the minimap. It runs on [ViceHook](https://github.com/0x000NULL/vicehook) and needs no other mod. There
 is also a first version for PengVIn, the Linux runner.
 
-Version 0.10.0. It works with **one game build only** (Xbox Series title build 1794606036). On any other build it
+Version 0.10.1. It works with **one game build only** (Xbox Series title build 1794606036). On any other build it
 does not start, and says why in its log.
 
 Up to 0.8.0 Route Arrows was an add-on for [Kerosene](https://github.com/ACDevkit/Kerosene). It no longer is one. If
@@ -29,7 +29,10 @@ you use Kerosene as well, read [If you also use Kerosene](#if-you-also-use-keros
 - Ten colours, all taken from the game's own colour table, so they follow its colour-blind settings. Each kind of
   route has its own: Route Blue on your waypoint's route and Race Pink on a mission's and a race's by default, the
   minimap's colours for them.
-- When you drive beside the route, the first arrows start in front of your car and lead you back onto it.
+- When you drive beside the route, the line starts at your front bumper and runs straight to where it meets the route,
+  like a chain. More than about 14 m off, it starts at that meeting point instead, and fills in up to your bumper again
+  when you come back.
+- Where a wall stands close beside the route, as on some ramps, the arrows keep clear of it.
 - Dimmer arrows show where a later part of the route passes close by, such as the other side of a divided road.
 - Where the route passes over or under itself, in a multi-storey car park or on a road over the road it came along,
   the arrows stay on their own level, and the dimmer ones show only a part of the route within 2 m of your height.
@@ -42,11 +45,11 @@ Each release on the [Releases](https://github.com/SpysyWeeb/route-arrows/release
 that fits you: one of the first two for [ViceHook](https://github.com/0x000NULL/vicehook), or the last for PengVIn.
 
 **New to mods, or no ViceHook yet:** take `RouteArrows-<version>-with-ViceHook.zip`. It holds the plugin and the
-official ViceHook 0.14.0, unchanged.
+official ViceHook 0.38.1, unchanged.
 
 1. Find the mods folder: `%LOCALAPPDATA%\larp\mods` for larp, `%LOCALAPPDATA%\victory\mods` for VIctory and its
    forks (make the `mods` folder if it is not there). For other layers, ViceHook's
-   [install guide](https://github.com/0x000NULL/vicehook/blob/v0.14.0/docs/INSTALL.md) says where it is. If the
+   [install guide](https://github.com/0x000NULL/vicehook/blob/v0.38.1/docs/INSTALL.md) says where it is. If the
    folder already holds a `ViceHook.dll`, take the other download instead: this one would replace that file.
 2. Close the game, because it loads ViceHook only when it starts. Then unzip the download into the mods folder.
 3. Start the game.
@@ -152,8 +155,9 @@ Back On with Wave, Quick Shift becomes Quick, and Slow Shift becomes Smooth, bot
 **Lane Changes.** How the line moves over when you change lanes or the game moves its route. Wave: one arrow after
 another, the nearest first. Smooth: all together, slower. Quick: almost at once.
 
-**Lead Me Back.** On: when you drive beside the route, the first arrows start in front of your car and lead back to it.
-Off: the arrows stay on the route.
+**Lead Me Back.** On: when you drive beside the route, the line starts at your front bumper and leads back to the route
+ahead. It gets there before an announced turn. More than about 14 m off, the arrows between you and that meeting point go
+away until you come back. Off: the arrows stay on the route.
 
 **Wider On Straights** and **Only At Turns** thin the arrows out, so the 67 the game gives reach further. Wider On
 Straights keeps the Spacing in curves and makes the gaps on straights 2 to 6 times as wide. Only At Turns shows arrows
@@ -198,9 +202,9 @@ Kerosene's Addons.
 
 ## Status
 
-This is a test release. New in 0.10.0 is the part that lays and moves the arrows, written anew: they are one linked line
-now. It was driven with ViceHook on highways, in towns, over bridges, on water, in races, on a mission
-and through U-turns. Route Preview was also written anew, and has been driven less. The PengVIn version is a first one, driven once so far.
+This is a test release. New in 0.10.1 is how the line leads back to the route, and that it keeps clear of walls. It was
+driven for more than three hours on PengVIn, and for a short while with ViceHook 0.38.1. 0.10.0 was driven with ViceHook on
+highways, in towns, over bridges, on water, in races, on a mission and through U-turns.
 
 The arrows follow only a route the game has planned, the line the minimap draws. Some missions mark where to go with
 a marker on the minimap and plan no route to it; there are no arrows then, until you set a waypoint or the mission
@@ -214,8 +218,8 @@ lie level, a little above the route's height.
 
 - It reads the game's GPS routes (your waypoint's, a mission's and a race's) from the game's memory, and asks the game
   for your character, the vehicle you are in, where it is and which way it points, whether it is in the air, the size of its model (once per
-  vehicle), the frame time (to notice a pause) and the ground's height and slope under each arrow. It also reads the
-  game's icon slots, its table of icon types and its colour table. Only while Pulse is Follows Music (the default), it
+  vehicle), the frame time (to notice a pause), the ground's height and slope under each arrow, and whether a wall
+  stands within 4 m of the route, up to 80 m ahead. It also reads the game's icon slots, its table of icon types and its colour table. Only while Pulse is Follows Music (the default), it
   reads the beat of the music from the game's memory, and asks the game for its number of radio stations, to check
   that what it reads is the radio's.
 - It creates, pulses, fades and removes arrows through the game's own icon functions, and moves an arrow by writing its
@@ -263,7 +267,7 @@ A build on Windows with Visual Studio has not been tried.
 |---|---|
 | `route_probe.cpp` | The plugin: the game calls, the tick, the settings' setters |
 | `line.inc` | The arrow engine's side on the game: what it is asked each frame, and the arrows' start and end |
-| `line_core.h` and the other `line_*.h` | The arrow engine, free of game calls: the route, the linked line, lane changes, leading back, heights, the wave, the hints |
+| `line_core.h` and the other `line_*.h` | The arrow engine, free of game calls: the route, the linked line, lane changes, leading back, walls, heights, the wave, the hints |
 | `probe_core.h` | Small helpers, free of game calls: the colours, the ranges of the settings, memory checks |
 | `icons.inc` | The game's icon system as the plugin uses it |
 | `solo.inc` | Its side on ViceHook: the script, the menu, the keyboard and the controller, `RouteArrows.ini` |

@@ -188,6 +188,8 @@ int main(int argc, char** argv) {
     // a start: the settings written, the arrows and the hints out
     frames(120);
     check(icons(0) >= 59 && icons(0) <= 66, "arrows and hints out", icons(0));
+    check(besideWall(false) >= 6, "arrows beside the wall", besideWall(false));
+    check(besideWall(true) == 0, "too near to the wall", besideWall(true));
     check(icons(1) >= 30, "shown whole", icons(1));
     check(g_number > 0 && g_number < 10, "the size reached the game", g_number);
     check(file("RouteArrows.ini").find("Menu Key = F9") != std::string::npos, "the settings, with their menu key", 0);

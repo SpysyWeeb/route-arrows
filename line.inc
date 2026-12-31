@@ -220,6 +220,8 @@ void lineWhole() {
     to.ok = to.ok && readVal(at + line::kSlotCountAt, &after) && after == count;
 }
 
+Entity g_follows;  // what the arrows follow: a line that feels for walls passes through it
+
 // Everything the engine gets in this tick. A tick without a player, or on a paused game, is a held one: in.runs stays false
 void lineInputs(double now) {
     Live& s = g_live;
@@ -229,7 +231,7 @@ void lineInputs(double now) {
     if (!(frameTime() > 0.f)) return;
     const Entity ped = playerPed();
     if (!ped.valid()) return;
-    const Entity car = mover(ped);
+    const Entity car = g_follows = mover(ped);
     const Vector3 at = coords(car);
     const float place[3] = {at.x, at.y, at.z};
     if (!saneGps(place)) return;  // a car on no map counts as a pause: the engine's steps along the line end only on one
@@ -288,6 +290,39 @@ bool lineGround(double x, double y, double top, double* z, double* gx, double* g
     *gx = road ? float(-double(n.x) / n.z) : 0;
     *gy = road ? float(-double(n.y) / n.z) : 0;
     return found;
+}
+
+// The engine's wall port: from the road under the place, kFeelOver above it and along its slope, kFeels to each side. What is lower, a curb
+// or a bump, is no wall. A call that died leaves g_feelIn set: from the next tick on the game is not asked again
+constexpr double kFeelOver = 0.5, kFeelSlope = 0.3;  // m; metres a metre at the most
+bool g_feelIn = false, g_feelBroken = false;
+double g_feltSaid = -10;
+bool feelWalls(const line::P3& p, const line::P2& way, double* left, double* right) {
+    double z, gx, gy;
+    if (!lineGround(p.x, p.y, p.z + line::kAbove, &z, &gx, &gy) || std::fabs(z - p.z) > line::kWithin) return false;
+    const Vector3 from = {float(p.x), float(p.y), float(z + kFeelOver), 0.f};
+    g_feelIn = true;
+    for (const int side : {1, -1}) {
+        const double x = -way.y * side, y = way.x * side;
+        const double rise = line::clamp(gx * x + gy * y, -kFeelSlope, kFeelSlope);
+        const Vector3 to = {float(p.x + x * line::kFeels), float(p.y + y * line::kFeels), float(from.z + rise * line::kFeels), 0.f};
+        double& metres = side > 0 ? *left : *right;
+        if (!lineHits(from, to, g_follows, &metres)) metres = line::kFeels;
+    }
+    g_feelIn = false;
+    if (std::min(*left, *right) < 1.5 && nowSec() - g_feltSaid >= 2) {
+        g_feltSaid = nowSec();
+        plog("line: a wall beside the route: %.2f m to the left, %.2f m to the right, at %.1f %.1f %.1f", *left, *right, p.x, p.y, z);
+    }
+    return true;
+}
+line::WallPort wallPort() {
+    if (g_feelIn) {
+        g_feelIn = false;
+        g_feelBroken = true;
+        plog("line: asking the game for a wall failed: the arrows lie on the route from now on, also beside one");
+    }
+    return g_feelBroken || !g_canFeel ? nullptr : feelWalls;
 }
 
 // ---- what the log says ---------------------------------------------------------------------------------------------------------------
@@ -364,7 +399,7 @@ void lineStep(double now) {
     lineInputs(now);
     LineIcons icons{s.icons}, hintIcons{s.hintIcons};
     s.inside = true;
-    line::tick(s.state, s.in, s.out, lineGround, icons);
+    line::tick(s.state, s.in, s.out, lineGround, icons, wallPort());
     if (!s.out.held) {
         const bool looks = s.hints.looks(s.state, s.in);
         if (looks) lineWhole();
@@ -391,6 +426,7 @@ const char* startArrows() {
     g_routeKind = kRouteWaypoint;  // without the colour they still start, in the race's pink, with the kick
     g_kindHolds = setChevronKind(&probe::kIconPresets[inEffect().colour]) ? inEffect().colour : -1;
     g_hasForward = nativeExists(kForwardNative.id) != FALSE;
+    g_canFeel = nativeExists(kRayNatives[R_LINE].id) && nativeExists(kRayNatives[R_RESULT].id);
     lineStart();
     g_arrowsOn = true;
     g_colourDirty = g_rowsTouched = false;
@@ -400,7 +436,8 @@ const char* startArrows() {
     g_lineWindow = g_lineTotal = LineCount{};
     g_lineWindow.since = g_lineTotal.since = nowSec();
     for (int k = 0; k < kRouteKinds; ++k) logKindAtStart(k);
-    plog("line: runs; the forward vector: the game %s; the icon slots can be written", g_hasForward ? "has it" : "does not have it");
+    plog("line: runs; the forward vector: the game %s; walls beside the road: %s; the icon slots can be written",
+         g_hasForward ? "has it" : "does not have it", g_canFeel ? "it can be asked" : "it cannot be asked");
     return nullptr;
 }
 

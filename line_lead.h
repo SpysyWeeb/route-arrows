@@ -1,57 +1,62 @@
-// The lead: is the car on this line (`tracked`), how far the near arrows of one whole line lie over toward the car, and over how much
-// road the line bends there. The law has one for each line it still shows.
+// The lead: is the car hooked to this line (Track), and the chain from its bumper to one whole line (Lead). The law has one for each line it
+// still shows.
 //
-//     x         metres ahead of the car's front along the line
-//     side      how far the car lies beside the line, at the car's own station
-//     share     of the lead, 0 to 1: the head of the line lies share x lane(s) beside the line, between it and the car's path
-//     lane(s)   how far the car's path lies beside the line at station s: side + S(car) - S(s), where S(s) is how far the line has gone
-//               sideways by its own lane steps up to s; so the lead is measured where the arrow lies and not where the car is
-//     length    of the bend: it starts at the front, where the line lies aside by all of the lead, and is on the route
-//               `length` ahead of it
-//     room      metres from the front to the next decision point ahead
+//     THE CHAIN is the shortest line from the bumper to a place of the route ahead, its END, between two walls: the route itself, and the
+//     car's own way beside it. So it never goes over to the route's other side and never farther in than the car; between the two it is
+//     straight; where the route bends round it, it lies on the route. Its end is rounded (kEndRound), and beyond that nothing hangs on the
+//     car.
+//
+//     station   metres on the line's own ruler; `front`: the one square to the car's bumper
+//     hook      where the chain begins: at the bumper, but within a metre of the route nearer to the route (kCalm)
+//     apart     how far aside of the route that is
+//     length    metres of road from the front to the chain's end
 #pragma once
 
 #include "line_car.h"
 
 namespace line {
 
-constexpr double kTrackNear = 5.5, kTrackAngle = 30.0, kTrackFor = 1.0;  // tracked is set: this near the line, m; heading within
-                                                                         // this of it; for so long, s
-constexpr double kTrackKeep = 9.0, kTrackBad = 1.0;  // ...kept: this near, m (two lanes and a little); not across it or off its level for longer
-                                                     // than this, s
+constexpr double kTrackNear = 5.5, kTrackAngle = 30.0, kTrackFor = 1.0;  // the Route keeper's: this near the line, m; heading within this
+                                                                         // of it; for so long, s
+constexpr double kTrackBad = 1.0;                                   // ...and not across it, or off its level, for longer than this, s
 constexpr double kSlowAngle = 60.0, kSlowAt = 10.0, kFastAt = 20.0;  // "across", once tracked: over 60 degrees at 10 m/s, over
                                                                      // kTrackAngle at 20 m/s
-constexpr double kKneeFrom = 1.0, kKneeTo = planted(kKneeTo4) ? 4.0 : 3.0;  // m: no lead up to the one, the car's own offset from the other on
-constexpr double kPlay = 0.6;                         // m of play in the knee: a car that weaves beside the route moves the head less
-constexpr double kLeadMost = 5.0;                     // m: the lead stays under this however far aside the car is (1.25 x this where the route goes
-                                                      // away ahead): more is a long bend, and arrows that rush over it
-constexpr double kBendLeast = 12.0, kBendTime = 1.1, kBendMost = 90.0;  // m, s, m: the bend's length by the speed alone; the most
-constexpr double kArc = 0.25;                         // the share of the bend's length that each of its two arcs takes
-constexpr double kChain = 4.5;                        // m of bend for each metre of height
-constexpr int kHeights = 4;
-constexpr double kHeightsAt[kHeights] = {0.0, 30.0, 60.0, 90.0};  // m ahead of the front where the bend's height is taken
-constexpr double kJoin = 16;                          // the power that joins the limits of the bend
-constexpr double kMargin = 10.0;                      // m: the bend is over this far before a decision point
-constexpr double kCloseK = 8.0, kCloseT = 0.4;        // the lead is let go over 8 x lead + 0.4 s x speed before the point
-constexpr double kOpenM = 8.0, kOpenT = 1.0;          // ...and taken up again over 8 m + 1.0 s x speed after it
-constexpr double kTurnAhead = 200.0, kTurnBehind = 100.0;  // m: a decision point counts this far ahead of the front, and behind it
-constexpr double kDueLeast = 0.30;                    // s: a line that has to be on the route in a hurry still takes this long
-constexpr double kLaneMore = 0.25;                    // where the route goes away from the car ahead of it, the lead reaches 1.25 x side
-                                                      // at the most
-constexpr double kTight = 0.5, kTightOver = 10.0;     // the lead takes this share of a bend's radius on its inside; a curve counts over
-                                                      // this many m
-constexpr double kCurveStep = 2;                      // m, whole ones: the curve is asked at every such station
+constexpr double kHookNear = 9.0, kHookAngle = 45.0, kHookFor = 0.3;  // the chain's: it is hooked on so near the line, whoever goes along it
+constexpr double kHookKeep = 14.0;     // ...and stays on up to here, m, whichever way the car points
+constexpr double kCalm = planted(kCalmer) ? 1.4 : 0.7;  // m: a car so far beside the route has the chain half way to it; one that weaves within
+                                                        // half a metre moves next to nothing
+constexpr double kChainLeast = 12.0, kChainTime = 1.1, kChainWay = 3.0;  // the chain's length: m, s of the car's speed, and m for each metre
+                                                                         // that the hook lies apart
+constexpr double kChainMost = 160.0;   // m: it is never longer, however fast the car goes
+constexpr double kMargin = 10.0, kShorter = 0.5;  // m: it ends so far before a decision point; but it is never made shorter for one than this
+                                                  // share of its length
+constexpr double kGrows = 0.5;         // ...and behind the point it grows so many metres for each that the car drives
+constexpr double kTight = 0.6;         // of a bend's radius: farther in the chain does not go round it, nor does it begin there
+constexpr double kEndRound = 0.2;      // the share of its length over which its end is rounded, to both sides
+constexpr int kSquare = 4;             // steps to the station that is square to the bumper
+constexpr int kGateEvery = 2;          // m: the road is looked at every such station
+constexpr double kTurnAhead = 200.0;   // m: a decision point counts this far ahead of the front
+constexpr double kDueLeast = 0.30;     // s: a line that has to be on the route in a hurry still takes this long
+constexpr double kArc = 0.25;          // of shape()
+constexpr double kParted = 1.5;        // m from one sample to the next, and more: the road steps aside there, from the old one to the new one, while a new
+                                       // tail waits
 
 // ---- is the car on this line ----------------------------------------------------------------------------------------------
-// The law asks it twice of the newest line: for the lead, as far aside as kTrackKeep, and for the Route keeper, farther: there the car vouches for a
-// wide move of its road
+// The law asks it twice of the newest line: for the chain, and for the Route keeper, where the car vouches for a wide move of its road
+struct Held {               // how the car is held to the line
+    double within, angle, time;  // taken up: so near, so straight, for so long
+    double keep;            // kept: as near as that, m
+    bool across;            // ...and lost when it stands across the line. (Not a chain once hooked on: in a slide it is needed most)
+};
+constexpr Held kRoads = {kTrackNear, kTrackAngle, kTrackFor, kKeep, true}, kHook = {kHookNear, kHookAngle, kHookFor, kHookKeep, false};
+
 struct Track {
-    double keep;  // kept: as near as that, m
+    Held held;
     bool tracked;
     double good, bad;
 
-    void start(double itsKeep) {
-        keep = itsKeep;
+    void start(const Held& itsOwn) {
+        held = itsOwn;
         lose();
     }
 
@@ -60,40 +65,41 @@ struct Track {
         good = bad = 0.0;
     }
 
+    // The line has just begun, or the car was found elsewhere on it, and near the car it comes up anew: a chain that was on stays on, if the car goes
+    // along there; else tick() may take it up at once. (Later the arrows would come up a second time)
+    void again(const Moment& now, const Place& place) {
+        const bool heads = now.heading.x != 0 || now.heading.y != 0;
+        tracked = tracked && heads && std::fabs(turn(now.heading, place.direction)) <= 90 && place.level;
+        good = held.time;
+        bad = 0.0;
+    }
+
     // place: the car on the line. speed: the smoothed one
     void tick(const Moment& now, const Place& place, double speed) {
         const bool heads = now.heading.x != 0 || now.heading.y != 0;  // ((0, 0): not known)
         const double angle = heads ? std::fabs(turn(now.heading, place.direction)) : 0.0;
-        if (std::fabs(place.side) > keep) {  // (in the air too)
+        if (std::fabs(place.side) > held.keep) {  // (in the air too)
             lose();
         } else if (now.airborne) {
             return;
         } else if (!tracked) {
-            const bool on = std::fabs(place.side) <= kTrackNear && place.level && heads && angle <= kTrackAngle;
+            const bool on = std::fabs(place.side) <= held.within && place.level && heads && angle <= held.angle;
             good = on ? good + now.dt : 0.0;
-            tracked = good >= kTrackFor - 1e-9;
+            tracked = good >= held.time - 1e-9;
             bad = 0.0;
         } else {
             const double u = clamp((kFastAt - speed) / (kFastAt - kSlowAt), 0.0, 1.0);
-            const bool along = !heads || angle <= kTrackAngle + (kSlowAngle - kTrackAngle) * u;
+            const bool along = !held.across || !heads || angle <= kTrackAngle + (kSlowAngle - kTrackAngle) * u;
             bad = place.level && along ? 0.0 : bad + now.dt;
             if (bad > kTrackBad) lose();
         }
     }
 };
 
-// ---- how far, and over how much road --------------------------------------------------------------------------------------
-// the largest of the values, smoothly: a little over it where several are alike
-template <int n>
-double pnorm(const double (&values)[n], double power) {
-    const double most = *std::max_element(values, values + n);
-    if (!(most > 0)) return 0.0;
-    double sum = 0.0;
-    for (const double v : values) sum += std::pow(v / most, power);
-    return most * std::pow(sum, 1 / power);
-}
+// ---- the chain --------------------------------------------------------------------------------------------------------------
+struct Room { bool known; double m; };  // metres to the next decision point ahead; not known: none within kTurnAhead
 
-// the bend: 1 to 0 as u goes from 0 to 1, two arcs with a straight between them
+// a bend: 1 to 0 as u goes from 0 to 1, two arcs with a straight between them
 inline double shape(double u) {
     constexpr double kSteep = 1 / (1 - kArc);
     if (u <= 0) return 1.0;
@@ -101,29 +107,6 @@ inline double shape(double u) {
     if (u < kArc) return 1 - kSteep * u * u / (2 * kArc);
     if (u > 1 - kArc) return kSteep * ((1 - u) * (1 - u)) / (2 * kArc);
     return 1 - kSteep * (u - kArc / 2);
-}
-
-struct Room { bool known; double m; };  // metres to the next decision point ahead; not known: none within kTurnAhead
-
-// The bend's length: by the speed, and long enough for its height. A decision point shortens it, but never so far that the line breaks:
-// what is still being paid near the point is paid in time by due()
-inline double bend(double height, double speed, const Room& room) {
-    const double whole = kChain * height;
-    double b = pnorm({kBendLeast + kBendTime * speed, whole}, 4);
-    const auto least = [](double x, double y) { return std::pow(std::pow(x, -kJoin) + std::pow(y, -kJoin), -1 / kJoin); };
-    if (room.known) b = least(b, std::max(room.m - kMargin, 0.5));
-    b = pnorm({b, whole}, kJoin);  // always, or the bend would step where a point comes into the 200 m
-    return least(b, kBendMost);
-}
-
-// How far the whole lead goes at a place where the car's lane lies `lane` beside the line: all of it where the line comes over to the car
-// or stays, so that no arrow lies beyond the car's lane; where it goes away from the car softly less, 1.25 x side at most
-inline double reachOf(double side, double lane) {
-    const double a = std::fabs(side), r = std::fabs(lane);
-    if (a == 0) return 0.0;
-    if (r <= a) return lane;
-    const double q = (r - a) / (kLaneMore * a);
-    return std::copysign(a * (1 + kLaneMore * q / (1 + q)), lane);
 }
 
 // Seconds from now in which every change has to be paid at every station up to the decision point `room` metres ahead: the car's front is
@@ -140,109 +123,193 @@ inline Room toPoint(const Turns& turns, double front) {
     return out;
 }
 
-// S(s): how far a line with these lane steps has gone to the left by them, up to station s
-using LaneSteps = List<LaneStep, kStepsMost>;
-inline double goneAside(const LaneSteps& steps, double s) {
-    double out = 0.0;
-    for (const LaneStep& t : steps) out += t.side * E((s - t.begin) / (t.end - t.begin));
-    return out;
+// ---- places on one whole line ---------------------------------------------------------------------------------------------
+struct Lies { P3 at; P2 way; };
+// The direction at sample i for the chain, which lies square to it: wayAt()'s; but where the road steps aside right behind it, by the samples before
+// it alone. Else an arrow beside the route would swing aside with the step, and back in the tick in which the new tail closes it
+inline P2 leadWayAt(const Spine& l, int i) {
+    const bool ends = !planted(kLeadSwings) && 0 < i && i + 1 < l.n && dist(l.q[i], l.q[i + 1]) >= kParted;
+    return wayAt(ends ? Spine{l.q, l.lo, i + 1, l.final} : l, i);
+}
+// the place at station s and the direction there, which turns evenly from sample to sample. way: the direction at a sample
+inline Lies lies(const Spine& l, double s, P2 (*way)(const Spine&, int) = wayAt) {
+    const double k = s - l.lo;
+    const int i = std::min(std::max(floored(k), 0), l.n - 2);
+    const double u = k - i, v = clamp(u, 0.0, 1.0);
+    const P3 &a = l.q[i], &b = l.q[i + 1];
+    const P2 d = way(l, i);
+    if (u == 0) return {a, d};
+    const P2 e = way(l, i + 1);
+    const double x = d.x + v * (e.x - d.x), y = d.y + v * (e.y - d.y);
+    double m = std::hypot(x, y);
+    if (m == 0) m = 1e-9;
+    return {{a.x + u * (b.x - a.x), a.y + u * (b.y - a.y), a.z + v * (b.z - a.z)}, {x / m, y / m}};
 }
 
-// The curvature that counts on the car's side of the road (side 1: to the left): a power mean over kTightOver metres of road, with the
-// bend's own weight ahead of the front and fading behind it. It is asked at the road's own stations: the car passes them evenly, where
-// places that go along with it would step from sample to sample
-inline double innerCurve(const Spine& spine, double front, double side, double speed) {
-    const double length = kBendLeast + kBendTime * speed;
-    double total = 0.0;
-    for (double s = kCurveStep * std::ceil((front - kTightOver) / kCurveStep); s < front + length; s += kCurveStep) {
-        const double k = side * curvature(spine, s), x = s - front;
-        if (k > 0) total += std::pow(k * (x < 0 ? E(1 + x / kTightOver) : shape(x / length)), 4) * kCurveStep / kTightOver;
-    }
-    return std::pow(total, 0.25);
-}
+// Radians a metre at station s, a bend to the left positive: the mean over 3 m to both sides
+inline double bendAt(const Spine& l, double s) { return turn(lies(l, s - 3, leadWayAt).way, lies(l, s + 3, leadWayAt).way) * (kPi / 180.0) / 6; }
 
-// ---- the lead of one line ---------------------------------------------------------------------------------------------------
-struct Lead {
-    double used, at;     // the play: how much of it is taken up (kPlay: the car last went away from the line, 0: it last came nearer);
-                         // the distance from the line at which it was last stepped
-    bool stepped;        // `at` is known
-    bool still;          // the car was let go: share, side and steps stay as they are
-    double share, length;
-    Room room;
-    double side, here, front;  // here: S(car)
-    LaneSteps steps;     // the line's
+struct Link { double s; P2 at; };           // a place of the chain, and the station it is square to
+struct Gate { double s; P2 road, wall; };   // the chain goes through between the two; both places of the last gate are its end
+constexpr int kGatesMost = int(kChainMost) / kGateEvery + 2;
+using Gates = List<Gate, kGatesMost>;
+using Links = List<Link, kGatesMost + 1>;
 
-    void start() {
-        used = kPlay;
-        at = share = side = here = front = 0.0;
-        stepped = still = false;
-        length = kBendLeast;
-        room = {};
-        steps.n = 0;
-    }
-
-    // The lead of the line that takes this one's place: the play goes on, set down where the car is on the new line
-    Lead anew(double itsSide) const {
-        Lead out;
-        out.start();
-        out.used = used;
-        out.at = std::fabs(itsSide);
-        out.stepped = true;
-        return out;
-    }
-
-    // The distance the knee is asked for. A car going away from the line is asked for its own; one that comes back for up to kPlay more, so
-    // that it is let go later than it was taken up. It hangs on the car's way only, not on the length of a tick
-    double play(double a) {
-        if (stepped && a != at) {
-            const bool out = a > at;
-            double r = out ? used / kPlay : 1 - used / kPlay;
-            r = std::tanh(std::atanh(clamp(r, 0.0, 1 - 1e-9)) + std::fabs(a - at) / kPlay);
-            used = kPlay * (out ? r : 1 - r);
-        }
-        at = a;
-        stepped = true;
-        return a - used + kPlay;
-    }
-
-    // Once a tick, with the car as it is now. shown: the line's. place: the car on it. on: this line has a lead
-    void settle(const Shown& shown, const Place& place, double nose, double speed, bool on) {
-        front = place.station + nose;
-        room = toPoint(shown.turns, front);
-        if (!still) {
-            side = place.side;
-            steps = shown.steps;
-            here = goneAside(steps, place.station);
-            const double a = std::fabs(side), asked = play(a);
-            share = on ? E((asked - kKneeFrom) / (kKneeTo - kKneeFrom)) : 0.0;
-            if (share > 0) {  // the most; the inside of a tight place; the decision points
-                share *= std::pow(1 + std::pow(a / kLeadMost, 8), -0.125);  // (soft: a lane of 4.1 m is led by 4.0, two of 8.3 m by 5.0)
-                const double c = innerCurve(shown.spine(), front, std::copysign(1.0, side), speed);
-                share *= std::pow(1 + std::pow(share * a * c / kTight, 4), -0.25);
-                if (room.known) {
-                    const double r = room.m - kMargin, most = pnorm({a, std::fabs(reachOf(side, lane(front)))}, 8);
-                    share *= r > 0 ? E(r / (kCloseK * share * most + kCloseT * speed)) : 0.0;
-                }
-                double past = std::numeric_limits<double>::infinity();
-                for (const Turn& t : shown.turns)
-                    if (0 < front - t.s && front - t.s <= kTurnBehind) past = std::min(past, front - t.s);
-                share *= E(past / (kOpenM + kOpenT * speed));  // (none behind: all of it)
+// The corners of the shortest way from the hook through all gates. A funnel from the last corner on: each gate makes it narrower, and where one
+// side comes over the other, that is the next corner (Lee and Preparata). sign: 1, the wall is to the left of the route
+inline void taut(const Link& hook, const Gates& gates, double sign, Links& out) {
+    const auto over = [&](const Link& a, const Link& b, const Link& c) {  // above 0: c lies to the wall's side of the way from a to b
+        return sign * ((b.at.x - a.at.x) * (c.at.y - a.at.y) - (b.at.y - a.at.y) * (c.at.x - a.at.x));
+    };
+    struct Side { int gate; Link link; } road = {}, wall = {};  // of the funnel
+    bool open = false;
+    out.n = 0;
+    out.add(hook);
+    for (int i = 0; i < gates.n;) {
+        const Link corner = out[out.n - 1];
+        const Side r = {i, {gates[i].s, gates[i].road}}, w = {i, {gates[i].s, gates[i].wall}};
+        const Side* turns = nullptr;
+        if (!open) {
+            road = r;
+            wall = w;
+        } else {
+            if (over(corner, road.link, r.link) >= 0) {
+                if (over(corner, wall.link, r.link) > 0) turns = &wall;
+                road = r;
+            }
+            if (!turns && over(corner, wall.link, w.link) <= 0) {
+                if (over(corner, road.link, w.link) < 0) turns = &road;
+                wall = w;
             }
         }
-        if (share > 0) {
-            double heights[kHeights];
-            for (int i = 0; i < kHeights; ++i) heights[i] = std::fabs(share * reachOf(side, lane(front + kHeightsAt[i])));
-            length = bend(pnorm(heights, kJoin), speed, room);
-        }
+        open = !turns;
+        i = (turns ? turns->gate : i) + 1;
+        if (turns) out.add(turns->link);
+    }
+    const Gate& end = gates[gates.n - 1];
+    if (out[out.n - 1].s < end.s) out.add({end.s, end.road});
+}
+
+// ---- the chain of one line --------------------------------------------------------------------------------------------------
+struct Lead {
+    Links chain;       // the hook, where it passes each gate, its end; none: this line has no chain
+    Spine spine;       // the line's own road
+    double front, length, apart;
+    int sign;          // 1: it lies to the left of the route, -1: to the right
+
+    void start() {
+        chain.n = 0;
+        spine = {};
+        front = length = apart = 0.0;
+        sign = 1;
     }
 
-    double lane(double s) const { return side + here - goneAside(steps, s); }
+    // Once a tick, with the car as it is now. shown: the line's. place: the car on it. on: this line has a chain
+    void settle(const Shown& shown, const Place& place, const Moment& now, double speed, bool on) {
+        start();
+        spine = shown.spine();
+        // the bumper swings out as the car turns away from the road; of one that stands across it or points back it does not (it would whip round with it)
+        const P2 a = lies(spine, place.station, leadWayAt).way, h = now.heading;
+        const double way = std::hypot(h.x, h.y), unit = way > 0 ? way : 1.0;
+        const double swing = now.nose * (a.x * h.y - a.y * h.x) / unit * std::max((a.x * h.x + a.y * h.y) / unit, 0.0);
+        const P2 bumper = {now.at.x + now.nose * a.x - swing * a.y, now.at.y + now.nose * a.y + swing * a.x};
+        front = place.station + now.nose;
+        const double less = std::max(1 - place.side * bendAt(spine, front), 0.5);
+        for (int n = 0; n < kSquare; ++n) {  // (in a bend that is not yet square to it)
+            const Lies l = lies(spine, front, leadWayAt);
+            front += ((bumper.x - l.at.x) * l.way.x + (bumper.y - l.at.y) * l.way.y) / less;
+        }
+        const Lies l = lies(spine, front, leadWayAt);
+        const double ox = bumper.x - l.at.x, oy = bumper.y - l.at.y, off = std::hypot(ox, oy);
+        apart = off * off / (off * off + kCalm * kCalm) * off;
+        sign = l.way.x * oy - l.way.y * ox > 0 ? 1 : -1;
+        length = reaches(shown.turns, speed, on ? apart : std::min(apart, kHookKeep));  // (without a chain it says where the row begins, however far
+                                                                                        // off the car is)
+        if (!on || off < 1e-3) return;
 
-    // metres to the left of the line at which this lead has station s
+        const double by = wall(front) / off, end = front + length;
+        const P2 hook = {l.at.x + by * ox, l.at.y + by * oy};
+        Gates gates;
+        gates.n = 0;
+        for (int n = 1; n <= int(kChainMost) / kGateEvery; ++n) {
+            const double s = kGateEvery * (std::floor(front / kGateEvery) + n);
+            if (s >= end) break;
+            const Lies g = lies(spine, s, leadWayAt);
+            const double w = sign * wall(s);
+            gates.add({s, {g.at.x, g.at.y}, {g.at.x - w * g.way.y, g.at.y + w * g.way.x}});
+        }
+        const P3 last = spine.at(end);
+        gates.add({end, {last.x, last.y}, {last.x, last.y}});
+        Links links;
+        taut({front, hook}, gates, sign, links);
+        chain.add(links[0]);
+        for (int n = 0, i = 1; n < gates.n - 1; ++n) {  // where the chain passes each gate
+            const Gate& g = gates[n];
+            while (links[i].s < g.s) ++i;
+            const P2 p = links[i - 1].at, q = links[i].at, d = {g.wall.x - g.road.x, g.wall.y - g.road.y};
+            const double before = (p.x - g.road.x) * d.y - (p.y - g.road.y) * d.x, after = (q.x - g.road.x) * d.y - (q.y - g.road.y) * d.x;
+            const double u = before != after ? clamp(before / (before - after), 0.0, 1.0) : 1.0;
+            chain.add({g.s, {p.x + u * (q.x - p.x), p.y + u * (q.y - p.y)}});
+        }
+        chain.add(links[links.n - 1]);
+    }
+
+    // The chain's length: by the speed and by how far aside it begins, `way`. Before a decision point it ends, and behind one it grows again. The least of
+    // the limits, smoothly: a little under it where several are alike
+    double reaches(const Turns& turns, double speed, double way) const {
+        double whole = kChainLeast + kChainTime * speed;
+        whole *= std::pow(1 + std::pow(kChainWay * way / whole, 4), 0.25);
+        const double least = kShorter * whole;
+        List<double, 2 + kLineTurnsMost> limits;
+        limits.n = 0;
+        limits.add(whole);
+        limits.add(kChainMost);
+        for (const Turn& t : turns) {
+            const double r = t.s - front;
+            if (!(-4 * whole < r && r <= kTurnAhead)) continue;  // (below, both softly: else the arrows would set off at once)
+            limits.add(r >= 0 ? least * std::pow(1 + std::pow(std::max(r - kMargin, 0.0) / least, 8), 1.0 / 8)
+                              : least + kGrows * (std::hypot(r, kMargin) - kMargin));
+        }
+        const double most = *std::min_element(limits.begin(), limits.end());
+        double sum = 0.0;
+        for (const double v : limits) sum += std::pow(v / most, -8);
+        return most * std::pow(sum, -1.0 / 8);
+    }
+
+    // metres from the route to the chain's other wall at station s: as far as the hook, but not round a tight bend's middle
+    double wall(double s) const { return apart * std::pow(1 + std::pow(std::max(sign * bendAt(spine, s), 0.0) * apart / kTight, 4), -0.25); }
+
+    // the station from which on no arrow hangs on the car
+    double over() const { return front + length * (1 + kEndRound); }
+    // the station at which the row begins while the car is not hooked on: there, but kMargin before a decision point at the latest
+    double away(const Turns& turns) const {
+        const Room room = toPoint(turns, front);
+        return room.known ? std::min(over(), front + room.m - kMargin) : over();
+    }
+
+    // metres to the left of the route at which the chain passes station s, which is not before the front
+    double off(double s) const {
+        if (s >= front + length) return 0.0;
+        const int i = std::min(std::max(floored(s / kGateEvery) - floored(front / kGateEvery), 0), chain.n - 2);
+        const Link &a = chain[i], &b = chain[i + 1];
+        const double u = (s - a.s) / std::max(b.s - a.s, 1e-9);
+        const Lies l = lies(spine, s, leadWayAt);
+        return l.way.x * (a.at.y + u * (b.at.y - a.at.y) - l.at.y) - l.way.y * (a.at.x + u * (b.at.x - a.at.x) - l.at.x);
+    }
+
+    // metres to the left of the route at which the arrow of station s lies. The end is rounded: a mean over the chain around s, which stays
+    // between the walls as they are at s. Behind the bumper it goes on beside the route as at the hook, between
+    // them too
     double aside(double s) const {
-        const double x = s - front;
-        if (share <= 0 || x >= length) return 0.0;
-        return shape(x / length) * share * reachOf(side, lane(s));
+        if (!chain.n) return 0.0;
+        const double most = wall(s);
+        s = std::max(s, front);
+        const double w = std::min(kEndRound * length, s - front);
+        if (s - w >= front + length) return 0.0;
+        constexpr int kShares[] = {1, 2, 3, 4, 3, 2, 1};
+        double sum = 0.0;
+        for (int k = -3; k <= 3; ++k) sum += kShares[k + 3] * off(s + w * k / 3);
+        return sign * clamp(sign * sum / 16, 0.0, most);
     }
 };
 

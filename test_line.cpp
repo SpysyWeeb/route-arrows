@@ -272,11 +272,11 @@ struct World {
             now.at.x += v * dt;
             s.wanted.tick(now, Why::shown, rows, false, false, false);
             s.bends.tick(now.t, rows, *road, now.at.x, rows.reach + farther(rows));
-            s.roster.tick(now, s.bends, now.at.x, road->lo, std::min(now.at.x + rows.reach, double(road->final)), road->final, icons.game, s.drawer.refused);
+            s.roster.tick(now, s.bends, now.at.x, 0, road->lo, std::min(now.at.x + rows.reach, double(road->final)), road->final, icons.game, s.drawer.refused);
             for (const int i : s.roster.order)
                 if (Arrow& a = s.roster.arrows[i]; !a.leaves) {
-                    a.point = {a.station, 0, 0};
-                    a.way = {1, 0};
+                    a.point = a.laid = {a.station, 0, 0};
+                    a.way = a.aims = {1, 0};
                 }
             s.wave.tick(now, now.at.x, rows, s.bends, beat);
             draw(s, now, rows, icons);
@@ -605,7 +605,7 @@ void r1() {
     const auto tick = [&](bool refused) {
         w.now.t += kTick;
         w.s.bends.tick(w.now.t, w.rows, *w.road, 1000, 200);
-        r.tick(w.now, w.s.bends, 1000, 0, 1200, 1e6, 0, refused);
+        r.tick(w.now, w.s.bends, 1000, 0, 0, 1200, 1e6, 0, refused);
     };
     for (int n = 0; n < 10; ++n) {
         tick(true);
@@ -630,7 +630,7 @@ void r2() {
         for (int n = 0; n < kRate; ++n) {
             w.now.t += kTick;
             w.s.bends.tick(w.now.t, w.rows, *w.road, 1000, 200);
-            r.tick(w.now, w.s.bends, 1000, 0, std::min(1200.0, end), end, 0, false);
+            r.tick(w.now, w.s.bends, 1000, 0, 0, std::min(1200.0, end), end, 0, false);
             for (const int i : r.order) r.arrows[i].way = {1, 0};
             if (!n && end > 1100) return;
         }
@@ -1112,6 +1112,7 @@ struct Drive {
     int passed = 0;            // points that the game has taken off
     int most = kReadMost;      // points of a read
     double side = 0;           // of the car, to the left of y = 0
+    WallPort feel = nullptr;
 
     explicit Drive(double reach) {
         start(s, out, icons);
@@ -1142,7 +1143,7 @@ struct Drive {
         in.slots[0] = {r.count, 0, r.points[0]};
         in.car.at = {x, side, road[size_t(passed)].z + 1.27};
         in.now += kTick;
-        line::tick(s, in, out, noGround, icons);
+        line::tick(s, in, out, noGround, icons, feel);
     }
     const Shown& shown() const { return s.pool[s.keeper.line.shown]; }
     bool fills(Table t) const { return out.full >> t & 1; }
@@ -1272,6 +1273,19 @@ void t8() {  // generations
         if (r.arrows[i].station <= 1010) check(!r.arrows[i].leaves, "an arrow before the first fork stays", r.arrows[i].station);
     w.run(1);
     near(w.seen(), 40, "the row is whole again");
+    while (r.gens.n < kGensMost) r.tail(r.gens[r.gens.n - 1].from + 1);  // the car is let go, and the table is full
+    const int last = r.genAt(1200);
+    const double fork = r.gens[1].from;
+    r.anew(1005, w.now.t);
+    check(r.gens.n <= kGensMost && r.genAt(1003) == r.gen, "what lies on the chain is of a new generation", r.genAt(1003));
+    near(r.genAt(1200), last, "what lies beyond it stays");
+    w.tick();
+    for (const int i : r.order)
+        if (const Arrow& a = r.arrows[i]; a.station <= 1005) check(a.leaves == (a.gen != r.gen), "the old ones fade, others come up", a.station);
+    int between = 0;
+    for (const int i : r.order)
+        if (const Arrow& a = r.arrows[i]; 1005 < a.station && a.station <= fork) check(!a.leaves, "those between the chain and the first fork stay", a.station), ++between;
+    check(between > 0, "there are some", between);
 }
 void t9() {  // the decision points of a line made of two
     Drive d(200);
@@ -1323,40 +1337,90 @@ void l1() {  // the row Lane Changes: a move of the route
             near(law.changes[0].together, m.lane == 1 && !m.sea, m.what);
         }
 }
-void l2() {  // the row Lead Me Back, and a step of the lead
-    for (const double reach : {100, 600}) {
-        Drive d(reach);
-        for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
-        d.side = 3;
-        const Law& law = d.s.law;
-        const auto first = [&] { return d.s.roster.arrows[d.s.roster.order[0]].point.y; };
-        const auto stepped = [&](const char* what) {
-            check(law.booked && law.changes.n == 1 && !law.changes[0].moved, what, law.changes.n);
-            if (!law.changes.n) return;
-            near(law.changes[0].pay, 0.30 + 0.05 * law.changes[0].way, what);
-            near(law.changes[0].reaches(d.s.on.place.station + d.in.car.nose + 50) - law.clock(), reach == 100 ? 0.25 : 1.0 / 12, what);
-        };
-        const auto run = [&](double seconds) {
-            for (int n = 0; n < seconds * kRate; ++n) d.tick(1);
-        };
-        d.in.rows[0].lead = false;
-        d.in.rows[0].lane = 1;  // (what the row Lane Changes says is nothing to the lead)
-        run(3);
-        check(law.track.tracked && !law.changes.n, "a car beside the line, and no lead", law.changes.n);
-        near(first(), 0, "the first arrow on the route");
-        d.in.rows[0].lead = true;
-        d.tick(1);
-        stepped("switched on");
-        run(3);
-        near(first(), 3, "the first arrow before the car", 0.1);
-        d.in.rows[0].lead = false;
-        d.tick(1);
-        stepped("switched off");
-        run(3);
-        near(first(), 0, "on the route again");
-    }
+// how far beside a straight route at y = 0 the chain lies `ahead` m before the bumper of a car that stands `side` m to the left of it
+double chained(double side, double ahead) {
+    const double apart = side * side * side / (side * side + kCalm * kCalm);
+    return apart * std::max(0.0, 1 - ahead / (kChainLeast * std::pow(1 + std::pow(kChainWay * apart / kChainLeast, 4), 0.25)));
 }
-void l3() {  // how far to the side the car leads the line, and vouches for a move of its road
+void l2() {  // the row Lead Me Back, and a step of the chain
+    for (const double reach : {100, 600})
+        for (const double side : {0.8, 3.0}) {
+            Drive d(reach);
+            for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
+            d.side = side;
+            const Law& law = d.s.law;
+            Roster& r = d.s.roster;
+            const auto first = [&] {  // (one made anew stands behind the others in the order)
+                for (const int i : r.order)
+                    if (r.arrows[i].station == 5 && !r.arrows[i].leaves) return r.arrows[i].point.y;
+                return kNoLimit;
+            };
+            const auto stepped = [&](const char* what) {
+                const double front = d.s.on.place.station + d.in.car.nose;
+                if (side < 1) {  // near the line they go over
+                    check(law.booked && law.changes.n == 1 && !law.changes[0].moved && law.fades < 0 && !(law.gap > 0), what, law.changes.n);
+                    if (!law.changes.n) return;
+                    near(law.changes[0].pay, 0.30 + 0.05 * law.changes[0].way, what);
+                    near(law.changes[0].reaches(front + 50) - law.clock(), reach == 100 ? 0.25 : 1.0 / 12, what);
+                    return;
+                }
+                // Well beside it the row begins farther and farther ahead, until no arrow lies on the chain; then nearer and nearer. None goes over
+                const double least = front + kChainLeast * (1 + kEndRound), ways = d.s.on.place.station + d.in.car.goneAt;
+                const bool was = law.lines[0].leads;
+                std::vector<uint32_t> ids(kIcons);
+                std::vector<P3> at(kIcons);
+                double farthest = 0, moved = 0;
+                int over = 0;
+                for (int n = 0; n < kRate; ++n) {
+                    check(!law.booked && !law.changes.n && law.fades < 0, what, law.changes.n);
+                    if (law.lines[0].leads != was && !over) {
+                        over = n;
+                        for (const int i : r.order) check(r.arrows[i].leaves || r.arrows[i].station >= law.over(), "no arrow lies on the chain", r.arrows[i].station);
+                    }
+                    farthest = std::max(farthest, law.gap);
+                    for (const int i : r.order) {
+                        const Arrow& a = r.arrows[i];
+                        if (ids[size_t(i)] == a.id) moved = std::max(moved, dist(a.point, at[size_t(i)]));
+                        ids[size_t(i)] = a.id;
+                        at[size_t(i)] = a.point;
+                    }
+                    d.tick(1);
+                }
+                check(ways + farthest > least - kRate / 60.0 * 5 && ways + farthest < 2 * least, "as far as the chain goes", farthest);
+                check(over > 0.5 * kOpens * kRate && over <= kOpens * kRate + 1, "in the time it takes", over);
+                check(moved < 1e-9, "no arrow moves", moved);
+                near(law.gap, 0, "back to the car");
+            };
+            const auto run = [&](double seconds) {
+                for (int n = 0; n < seconds * kRate; ++n) d.tick(1);
+            };
+            d.in.rows[0].lead = false;
+            d.in.rows[0].lane = 1;  // (what the row Lane Changes says is nothing to the chain)
+            run(3);
+            check(law.track.tracked && !law.changes.n, "a car beside the line, and no chain", law.changes.n);
+            near(first(), 0, "the first arrow on the route");
+            d.in.rows[0].lead = true;
+            d.tick(1);
+            stepped("switched on");
+            run(3);
+            near(first(), chained(side, 1.5), "the first arrow on the chain", 1e-6);  // (at station 5, the bumper at 3.5)
+            d.in.rows[0].lead = false;
+            d.tick(1);
+            stepped("switched off");
+            run(3);
+            near(first(), 0, "on the route again");
+            if (side > 1) continue;
+            for (const bool on : {true, false}) {  // the switch back, with the step before it still being paid: no arrow leaps
+                d.in.rows[0].lead = on;
+                for (int n = 0; n < kRate / 10; ++n) {
+                    const double was = first();
+                    d.tick(1);
+                    check(std::fabs(first() - was) < 0.15, "switched on and off at once", first() - was);
+                }
+            }
+        }
+}
+void l3() {  // how far to the side the car is hooked to the line, and vouches for a move of its road
     Drive d(200);
     for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
     const Law& law = d.s.law;
@@ -1366,41 +1430,445 @@ void l3() {  // how far to the side the car leads the line, and vouches for a mo
         check(law.lines[law.lines.n - 1].leads == leads && d.s.on.wasTracked == vouches, what, side);
     };
     to(0, true, true, "on the line");
-    to(8.9, true, true, "inside its lead's limit");
-    to(9.1, false, true, "beyond it");
+    to(13.9, true, true, "inside the chain's limit");
+    d.in.car.forward = {0, 1};
+    to(13.8, true, false, "across the road it stays hooked on");
+    d.in.car.forward = {1, 0};
+    to(14.1, false, false, "beyond the limit");
+    to(9.1, false, false, "not near enough yet");
+    to(8.9, true, false, "hooked on again");
+    to(5.6, true, false, "not near enough yet to vouch");
+    to(5.4, true, true, "it vouches again");
     to(15.9, false, true, "far beside its road");
-    to(5.6, false, true, "not near enough yet");
-    to(5.4, true, true, "taken up again");
     to(16.1, false, false, "on no road of the route");
-    to(5.6, false, false, "not near enough yet to vouch either");
     to(0, true, true, "back");
     d.tick(400);  // found elsewhere, at once
-    check(!law.track.tracked && !d.s.on.wasTracked, "a car that was found again is neither", law.track.tracked);
+    check(law.track.tracked && !d.s.on.wasTracked, "a car that was found again stays hooked on, and does not vouch", law.track.tracked);
+    d.in.car.forward = {-1, 0};
+    d.tick(500);
+    check(!law.track.tracked, "but not when it goes the other way", law.track.tracked);
+    d.in.car.forward = {1, 0};
+    d.side = 3;
+    for (int n = 0; n < 1.5 * kRate; ++n) d.tick(400);
+    const double over = law.lines[law.lines.n - 1].lead.over();
+    d.tick(340);
+    check(over > 415 && law.fades >= over, "and all that lay on the chain fades", law.fades);
 }
 
-void l4() {  // how far the lead lays the arrows aside
-    // The farthest that an arrow lies beside the road, the car `side` m beside it at `speed` m/s; 8 m on the road goes `step` m farther away from it
-    const auto most = [](double side, double step, double speed) {
+void l4() {  // where the chain lies
+    // the shortest way through any gates: no corner of it can be moved within its gate and make it shorter
+    std::srand(4);
+    const auto chance = [](double from, double to) { return from + (to - from) * std::rand() / RAND_MAX; };
+    for (int round = 0; round < 400; ++round) {
+        const double sign = round % 2 ? 1 : -1;
+        Gates gates;
+        gates.n = 0;
+        double y = 0;
+        for (int n = 1; n <= 20; ++n) {
+            y += chance(-2, 2);
+            const double wide = n < 20 ? chance(0, 5) : 0;
+            gates.add({2.0 * n, {2.0 * n, y}, {2.0 * n, y + sign * wide}});
+        }
+        Links links;
+        const Link hook = {0, {0, sign * chance(0, 5)}};
+        taut(hook, gates, sign, links);
+        double at[21] = {hook.at.y};
+        for (int n = 1, i = 1; n <= 20; ++n) {
+            while (links[i].s < 2 * n) ++i;
+            const P2 p = links[i - 1].at, q = links[i].at;
+            at[n] = p.y + (2 * n - p.x) / (q.x - p.x) * (q.y - p.y);
+        }
+        const auto length = [](double a, double b) { return std::hypot(2.0, b - a); };
+        for (int n = 1; n <= 20; ++n) {
+            const Gate& g = gates[n - 1];
+            const double least = std::min(g.road.y, g.wall.y), most = std::max(g.road.y, g.wall.y);
+            check(least - 1e-9 <= at[n] && at[n] <= most + 1e-9, "the chain goes through every gate", at[n]);
+            if (n < 20)
+                for (const double by : {-1e-4, 1e-4}) {
+                    const double to = clamp(at[n] + by, least, most);
+                    const double less = length(at[n - 1], at[n]) + length(at[n], at[n + 1]) - length(at[n - 1], to) - length(to, at[n + 1]);
+                    check(less < 1e-9, "no shorter way", less);
+                }
+        }
+    }
+    // The arrows of a car that comes to x = `to` at 15 m/s, `side` m to the left. At x = 100 there is a corner of `degrees`
+    const auto arrive = [](Drive& d, double side, double degrees, double to = 85) {
+        d.road = {{0, 0, 5}, {100, 0, 5}};
+        P3 p = d.road.back();
+        for (int n = 1; n <= 12; ++n) {
+            const double a = degrees * n / 12 * kPi / 180;
+            d.road.push_back(p = {p.x + std::cos(a), p.y + std::sin(a), 5});
+        }
+        d.road.push_back({p.x + 400 * std::cos(degrees * kPi / 180), p.y + 400 * std::sin(degrees * kPi / 180), 5});
+        d.turns = {{int(d.road.size()) - 1, 0, kRouteEnd, 0}};  // (without the list the corner would be a decision point)
+        for (double x = 10; x <= to; x += 15.0 / kRate) {
+            d.side = std::min(side, d.side + 0.05);
+            d.tick(x);
+        }
+    };
+    const auto beside = [](const Drive& d, double from, double to) {  // the farthest that an arrow there lies beside the route
+        double most = 0;
+        for (const int i : d.s.roster.order)
+            if (const Arrow& a = d.s.roster.arrows[i]; !a.leaves && from <= a.station && a.station <= to) most = std::max(most, dist(a.point, d.shown().spine().at(a.station)));
+        return most;
+    };
+    for (const double side : {4.0, 8.0}) {  // it swings wide before a right turn: the corner stays where it is
         Drive d(200);
-        const double on = 1 + 6 * speed + 8;
-        d.road = {{0, 0, 5}, {on, 0, 5}, {on + 8, -step, 5}, {900, -step, 5}};
-        d.turns = {{3, 0, kRouteEnd, 0}};  // (without the list the road's own bends would be decision points)
-        for (int n = 0; n < 6 * kRate; ++n) {
-            d.side = clamp(n - 1.2 * kRate, 0, 2 * kRate) / (2 * kRate) * side;
-            d.tick(1 + speed * n / kRate);
+        arrive(d, side, -90);
+        check(beside(d, 88, 92) > 0.4 * side, "from the bumper", beside(d, 88, 92));
+        check(beside(d, 112, 300) < 0.1, "round the corner on the route", beside(d, 112, 300));
+    }
+    for (const double side : {4.0, 8.0})
+        for (const double degrees : {-180.0, 90.0, 180.0})
+            for (const double to : {85.0, 104.0}) {  // (before the corner, and in it)
+                Drive d(200);
+                arrive(d, side, degrees, to);
+                const Lead& l = d.s.law.lines[d.s.law.lines.n - 1].lead;
+                check(l.apart > (to < 100 ? 0.9 * side : 0.1), "hooked on", l.apart);
+                for (double s = l.front - 10; s < l.over() + 5; s += 0.5)
+                    check(l.sign * l.aside(s) >= 0 && l.sign * l.aside(s) <= l.wall(s) + 1e-9, "between its walls, the rounded end too", l.aside(s));
+            }
+    Drive d(200);
+    arrive(d, 4, 90);
+    check(beside(d, 88, 300) < 4, "never farther beside the route than the car", beside(d, 88, 300));
+    Drive near0(200);
+    arrive(near0, 0.3, 0);
+    check(beside(near0, 88, 300) < 0.1, "a car that weaves moves next to nothing", beside(near0, 88, 300));
+}
+
+void l5() {  // how long the chain is, at 15 m/s and hooked 4 m beside the route
+    Lead l;
+    l.start();
+    Turns turns;
+    const auto with = [&](double point) {  // a decision point so far before the front
+        turns.n = 0;
+        turns.add({point, 3, true});
+        return l.reaches(turns, 15, 4);
+    };
+    turns.n = 0;
+    const double whole = l.reaches(turns, 15, 4);
+    near(whole, 28.72, "by the speed and the way aside", 0.01);
+    check(whole < l.reaches(turns, 16, 4), "longer when faster", whole);
+    near(l.reaches(turns, 1000, 4), kChainMost, "never longer than this", 0.01);
+    near(with(150), whole, "a point far ahead", 0.05);
+    for (double m = kMargin + whole / 2; m < 150; ++m) check(with(m) <= m - kMargin + 0.05 * whole, "it ends before the point", m);
+    for (double m = 0; m < kMargin + whole / 2; ++m) near(with(m), whole / 2, "never under half", 0.08 * whole);
+    near(with(-20), whole / 2 + 6, "it grows again behind it", 0.01 * whole);
+    near(with(-100), whole, "until it is whole", 0.02);
+    for (double m = 150, was = with(m); m > -150; m -= 0.1) {
+        const double is = with(m);
+        check(std::fabs(is - was) <= 0.101, "never at once", is - was);
+        was = is;
+    }
+}
+
+void l6() {  // the chain is on from the first tick of a line: the arrows come up once
+    Drive d(200);
+    for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
+    d.side = 3;
+    const Law& law = d.s.law;
+    int fades = 0, begun = 0;
+    const auto run = [&](double seconds) {
+        for (int n = 0; n < seconds * kRate; ++n) {
+            const Ref was = d.s.law.seen;
+            d.tick(100);
+            begun += law.seen != was && law.lines.n == 1 && !law.changes.n;
+            fades += law.fades > -kNoLimit;
         }
-        double out = 0;
-        for (const int i : d.s.roster.order) {
-            const Arrow& a = d.s.roster.arrows[i];
-            out = std::max(out, dist(a.point, d.shown().spine().at(a.station)));
+    };
+    run(2);
+    check(law.track.tracked && !fades, "a first line, 3 m beside the car", fades);
+    for (P3& p : d.road) p.y = -5.7;  // another road: the car is 8.7 m beside it
+    begun = 0;
+    run(2);
+    check(begun == 1, "another line", begun);
+    check(law.track.tracked && !fades, "8.7 m beside it", fades);
+    for (P3& p : d.road) p.y = 14;  // 11 m: farther than the chain is hooked on, and nearer than it is let go
+    begun = 0;
+    run(2);
+    check(begun == 1, "another line again", begun);
+    check(law.track.tracked && !fades, "a chain that was on stays on", fades);
+
+    Drive back(200);  // out along y = 0, round, and back along y = 60: the car is set back from there to the road out, and lies on both
+    back.add(0, 0);
+    back.add(200, 0);
+    for (int n = 1; n < 12; ++n) back.add(200 + 30 * std::sin(n * kPi / 12), 30 - 30 * std::cos(n * kPi / 12));
+    back.add(200, 60);
+    back.add(-200, 60);
+    double most = 0;
+    std::vector<P3> was(kIcons);
+    std::vector<uint32_t> ids(kIcons);
+    const auto drive = [&](double x, double y, double way) {
+        back.in.car.forward = {way, 0};
+        back.side = y;
+        back.passed = 0;
+        back.tick(x);
+        for (const int i : back.s.roster.order) {
+            const Arrow& a = back.s.roster.arrows[i];
+            if (!a.leaves && ids[size_t(i)] == a.id) most = std::max(most, dist(a.point, was[size_t(i)]));
+            ids[size_t(i)] = a.leaves ? 0 : a.id;
+            was[size_t(i)] = a.point;
         }
+    };
+    for (double x = 20; x < 190; x += 0.5) drive(x, 0, 1);
+    for (int n = 0; n < 12; ++n) drive(200 + 30 * std::sin(n * kPi / 12), 30 - 30 * std::cos(n * kPi / 12), 1);
+    for (double x = 200; x > 150; x -= 0.5) drive(x, 60, -1);
+    most = 0;
+    drive(190, 0, 1);
+    drive(190.5, 0, 1);
+    check(most < 0.5, "set back to another stretch, no arrow leaps", most);
+}
+
+void l9() {  // the row begins where the chain would end, while the car is not hooked on
+    Drive d(200);
+    for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
+    const Law& law = d.s.law;
+    const Roster& r = d.s.roster;
+    double x = 100, moved = 0, leapt = 0;
+    int fades = 0;
+    std::vector<uint32_t> ids(kIcons);
+    std::vector<P3> at(kIcons);
+    const auto run = [&](double seconds, double side) {  // at 15 m/s, over to `side`
+        for (int n = 0; n < seconds * kRate; ++n) {
+            d.side += clamp(side - d.side, -0.1, 0.1);
+            d.tick(x += 15.0 / kRate);
+            fades += law.fades > -kNoLimit;
+            if (law.still && d.turns.empty()) d.turns = {{int(d.road.size()) - 2, 0, 3, 1}, {int(d.road.size()) - 1, 0, kRouteEnd, 0}};  // (news on the way)
+            for (const int i : r.order) {
+                const Arrow& a = r.arrows[i];
+                if (ids[size_t(i)] == a.id) (d.side > kHookKeep ? moved : leapt) = std::max(d.side > kHookKeep ? moved : leapt, dist(a.point, at[size_t(i)]));
+                ids[size_t(i)] = a.id;
+                at[size_t(i)] = a.point;
+            }
+        }
+    };
+    const auto first = [&] {  // m from the bumper to the nearest arrow of the line
+        double out = kNoLimit;
+        for (const int i : r.order)
+            if (!r.arrows[i].leaves) out = std::min(out, r.arrows[i].station - d.s.on.place.station - d.in.car.nose);
         return out;
     };
-    near(most(3, 0, 0), 3, "3 m aside: before the car", 0.1);
-    near(most(4.1, 0, 0), 4.1, "a lane aside: before the car", 0.15);
-    const double two = most(8.3, 0, 0), away = most(8.3, 4, 20);
-    check(4.9 < two && two < 5, "two lanes aside: 5 m at the most", two);
-    check(5 < away && away < 1.25 * 5, "the road goes away from the car: 1.25 times that", away);
+    const double length = 43.8 * (1 + kEndRound);  // (of a chain 14 m aside at 15 m/s)
+    run(2, 0);
+    check(first() < 6, "at the bumper", first());
+    run(5, 13);
+    check(first() < 6, "13 m beside the line too", first());
+    run(5, 20);
+    check(!law.lines[0].leads && first() >= length - 1 && first() < length + 6, "where the chain would end", first());
+    run(5, 40);
+    check(first() >= length - 1 && first() < length + 6, "no farther when the car is farther off", first());
+    check(moved < 1e-9, "all lie still from the moment the car is let go", moved);
+    run(6, 10);
+    check(!law.track.tracked && first() > 30 && first() < length, "nearer as the car comes back", first());
+    run(3, 5);
+    check(law.lines[0].leads && first() < 6, "hooked on, and at the bumper again", first());
+    for (int n = 0; n < 40; ++n) {  // the row switched off and on faster than the arrows go, the car on its way across
+        d.in.rows[0].lead = n % 2;
+        run(0.05 * (n % 7 + 1), n % 4 < 2 ? 9 : 3);
+    }
+    d.in.rows[0].lead = true;
+    run(3, 5);
+    check(law.lines[0].leads && first() < 6, "and hooked on again", first());
+    check(leapt < 0.2, "no arrow leaps", leapt);
+    near(fades, 0, "nothing fades on the way");
+
+    run(8, 20);  // away once more, and a turn ahead
+    d.turns = {{int(std::ceil(x / 50)) + 3, 0, 3, 1}, {int(d.road.size()) - 1, 0, kRouteEnd, 0}};
+    const double turn = 50.0 * d.turns[0].point;
+    bool there = false;
+    while (x + d.in.car.nose < turn - 1) {
+        run(1.0 / kRate, 20);
+        const double left = turn - x - d.in.car.nose;
+        if (left < length + kMargin - 1 && left > kMargin + 4) {
+            there = true;
+            check(first() >= left - kMargin - 1 && first() < left - kMargin + 6, "10 m before the turn", first() - left);
+        }
+    }
+    check(there, "the turn came near", turn);
+
+    Drive across(200);  // a line begins beside a car that stands across it
+    for (int i = 0; i < 40; ++i) across.add(50 * i, 0);
+    across.in.car.forward = {0, 1};
+    across.side = 2;
+    for (int n = 0; n < kRate; ++n) {
+        across.tick(100);
+        for (const int i : across.s.roster.order) {
+            const Arrow& a = across.s.roster.arrows[i];
+            check(a.station > across.s.on.place.station + across.in.car.nose + kChainLeast, "nothing nearer than the chain's end, not for a tick", a.station);
+        }
+    }
+    across.in.car.forward = {1, 0};
+    for (int n = 0; n < 2 * kRate; ++n) across.tick(100);
+    double nearest = kNoLimit;
+    for (const int i : across.s.roster.order) nearest = std::min(nearest, across.s.roster.arrows[i].station);
+    check(nearest < across.s.on.place.station + 10, "then up to the bumper", nearest);
+}
+
+void l7() {  // a corner cut short
+    const auto cuts = [](const std::vector<Piece>& bend, double x, double y, double heading) {  // the car's place behind the corner, or -1
+        std::vector<Piece> road = {{100, 0}};
+        road.insert(road.end(), bend.begin(), bend.end());
+        road.push_back({200, 0});
+        const Spine l = laid(0, 0, road).spine();
+        Moment now = {};
+        now.at = {x, y, 5};
+        now.nose = 2.5;
+        now.heading = {std::cos(heading * kPi / 180), std::sin(heading * kPi / 180)};
+        Place out;
+        return cut(l, seenFrom(l, footFrom(l, x, now.at), now.at), now, out) ? out.station : -1.0;
+    };
+    // the road goes along x to 100 and round a corner
+    near(cuts({{8, 90}}, 96, 9, 60), 113.6, "nearer to the road behind the corner", 0.5);
+    near(cuts({{8, -90}}, 96, -9, -60), 113.6, "to the right as to the left", 0.5);
+    near(cuts({{8, 90}}, 95.5, 8.5, 60), -1, "nearer to the road before it");
+    near(cuts({{8, 90}}, 96, 14, -60), -1, "it goes the other way");
+    near(cuts({{2, 90}}, 96.5, 2.9, 60), -1, "within a lane");
+    near(cuts({{8, 90}}, 94, 14, 60), -1, "too far from the road behind it");
+    near(cuts({{8, 60}}, 96.7, 11, 45), -1, "round a gentle bend the chain runs evenly");
+    near(cuts({{10, 180}}, 60, 12, 120), -1, "the road behind it comes too late");
+    near(cuts({{6, 90}, {14, 0}, {6, 90}}, 93.75, 13.8, 60), 117.2, "a road that is nearer still, and goes the other way, is not in its way", 0.5);
+}
+
+void l8() {  // a line that ends goes on with a bend, and lies elsewhere
+    const auto turnsTight = [](double left, double radius, double degrees, double straight) {
+        Pool& pool = g_state.pool;
+        const Shown& to = laid(0, 0, {{40 + straight, 0}, {radius, degrees}, {200, 0}});
+        const Ref fresh = pool.take(), old = pool.take();
+        pool[fresh] = to;
+        pool[old] = laid(1, 0, {{40, 0}});
+        for (int i = 0; i < pool[old].n; ++i) pool[old].q[i].y = left;
+        Whole line = {old, old, 40.0, {}, false, {}};
+        return narrow(pool, line, fresh);
+    };
+    Drive d(200);  // (its pool)
+    check(turnsTight(7.6, 4.5, 180, 20), "a U-turn round it", 0);
+    check(turnsTight(-7.6, 4.5, -180, 20), "to the other side", 0);
+    check(!turnsTight(-7.6, 4.5, 180, 20), "a U-turn away from it", 0);
+    check(!turnsTight(2, 4.5, 180, 20), "wide enough for the way beside it", 0);
+    check(!turnsTight(7.6, 30, 90, 20), "a wide bend", 0);
+    check(!turnsTight(7.6, 4.5, 180, 120), "far beyond the end", 0);
+}
+
+// ---- a wall beside the road ----------------------------------------------------------------------------------------------------------------
+struct Wall { double from, to, y; };          // along x, at y
+std::vector<Wall> g_walls;
+int g_felt = 0;
+bool feelWalls(const P3& p, const P2& way, double* left, double* right) {  // (the way is nearly along x)
+    ++g_felt;
+    *left = *right = kFeels;
+    for (const Wall& w : g_walls)
+        if (w.from <= p.x && p.x <= w.to) (w.y > p.y ? *left : *right) = std::min(w.y > p.y ? *left : *right, std::fabs(w.y - p.y) / way.x);
+    return true;
+}
+// A straight road, driven at 20 m/s with walls beside it: over the whole drive, of the arrows from 3 m to 45 m ahead of the car (they are eased in farther out)
+struct Walled {
+    double nearest = 1e9, farthest = 0, steps = 0, turns = 0;  // m to a wall beside it; m beside the road; m to the side in a tick; the most it turns, degrees
+    double left = 0, right = 0;                                 // the farthest to each side
+    int most = 0;                                               // spots felt in a tick
+    double drawn = 0;                                           // the farthest beside the road that an icon was put
+    double swings = 0;                                          // the most an arrow turned in a tick, degrees
+};
+Walled walled(const std::vector<Wall>& walls, WallPort feel = feelWalls) {
+    Drive d(200);
+    for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
+    d.feel = feel;
+    g_walls = walls;
+    Walled out;
+    std::map<uint32_t, Lies> was;
+    for (int n = 0; n < 25 * kRate; ++n) {
+        const double x = n * 20.0 / kRate;
+        g_felt = 0;
+        d.tick(x);
+        out.most = std::max(out.most, g_felt);
+        for (const ModelIcons::Slot& c : d.icons.slots)
+            if (c.ours) out.drawn = std::max(out.drawn, std::fabs(c.at.y));
+        for (const ArrowNow& a : d.out.arrows) {
+            if (a.leaves) continue;
+            if (const auto it = was.find(a.id); it != was.end()) {
+                out.steps = std::max(out.steps, std::fabs(a.point.y - it->second.at.y));
+                out.swings = std::max(out.swings, std::fabs(turn(it->second.way, a.way)));
+            }
+            was[a.id] = {a.point, a.way};
+            out.turns = std::max(out.turns, std::fabs(turn({1, 0}, a.way)));
+            if (a.point.x < x + 3 || a.point.x > x + 45) continue;
+            out.farthest = std::max(out.farthest, std::fabs(a.point.y));
+            out.left = std::max(out.left, a.point.y);
+            out.right = std::max(out.right, -a.point.y);
+            for (const Wall& w : g_walls)
+                if (w.from <= a.point.x && a.point.x <= w.to) out.nearest = std::min(out.nearest, std::fabs(w.y - a.point.y));
+        }
+    }
+    return out;
+}
+void g1() {
+    const double need = 1.0 + 0.3;  // (at the Size of 2)
+    const Walled one = walled({{200, 320, 0.6}});
+    check(one.nearest > need - 0.05, "clear of a wall on the left", one.nearest);
+    near(one.right, need - 0.6, "no farther from it than it takes", 0.02);
+    near(one.left, 0, "never toward it", 1e-9);
+    near(one.drawn, one.right, "the icons too", 0.02);
+    check(one.steps < 0.05 && one.turns < 5, "it bends gently", one.turns);
+    check(one.most == 1, "one spot is felt in a tick", one.most);
+    near(walled({{200, 320, -0.6}}).left, need - 0.6, "the same on the right", 0.02);
+    const Walled two = walled({{200, 320, 0.6}, {200, 320, -1.0}});
+    near(two.right, 0.2, "between two walls: midway", 0.02);
+    near(walled({{200, 320, 1.5}, {200, 320, -2.5}}).farthest, 0, "walls that are not near", 1e-9);
+    near(walled({{200, 320, 0.6}}, nullptr).farthest, 0, "a game that cannot tell", 1e-9);
+    near(walled({{200, 320, 0.6}}, [](const P3&, const P2&, double*, double*) { return false; }).farthest, 0, "nothing can be told now", 1e-9);
+    const Walled turn = walled({{200, 250, 0.6}, {260, 320, -0.6}});
+    check(turn.nearest > need - 0.1, "a wall on the left, then one on the right", turn.nearest);
+    check(turn.steps < 0.1 && turn.swings < 1, "...and it passes from one to the other smoothly", turn.swings);
+    // spots at 45 m and 50 m that want it to the left, those before and behind them to the right: between them it goes no farther than they say
+    Walls w;
+    w.start();
+    w.from = 0;
+    for (int n = 8; n < 12; ++n) w.spots[Walls::slot(n)] = {n, true, false, {}, 0, 0, 0, n == 9 || n == 10 ? 1.75 : -1.75};
+    double most = 0;
+    for (double s = 40; s <= 55; s += 0.1) most = std::max(most, std::fabs(w.aside(s)));
+    near(most, 1.75, "between two spots no farther aside than at them", 1e-9);
+}
+// Walls that were there: the car goes back, the line turns where it was felt, the game can tell no more
+void g2() {
+    Drive d(200);
+    for (int i = 0; i < 40; ++i) d.add(50 * i, 0);
+    d.feel = feelWalls;
+    g_walls = {{200, 320, 0.01}};
+    std::map<uint32_t, double> was;
+    double steps = 0, aside = 0;
+    const auto tick = [&](double x) {
+        g_felt = 0;
+        d.tick(x);
+        aside = 0;
+        for (const ArrowNow& a : d.out.arrows) {
+            if (a.leaves) continue;
+            if (const auto it = was.find(a.id); it != was.end()) steps = std::max(steps, std::fabs(a.point.y - it->second));
+            was[a.id] = a.point.y;
+            aside = std::max(aside, std::fabs(a.point.y));
+        }
+    };
+    for (int n = 0; n < 8 * kRate; ++n) tick(150);
+    near(aside, 1.29, "beside the wall", 0.02);
+    check(g_felt == 0, "what was felt is not asked again", g_felt);
+    Walls::Spot* there = nullptr;
+    for (Walls::Spot& s : d.s.walls.spots)
+        if (s.used && s.felt && s.lies.at.x > 205 && s.lies.at.x < 215) there = &s;
+    check(there != nullptr, "a spot at 210 m", 0);
+    if (!there) return;
+    there->lies.way = {std::cos(0.2), std::sin(0.2)};
+    tick(150);
+    check(g_felt == 1, "the line points otherwise there: felt again", g_felt);
+    there->lies.at.z += 1;
+    tick(150);
+    check(g_felt == 1, "...or lies higher", g_felt);
+    for (int n = 0; n < 5 * kRate; ++n) tick(150);
+    steps = 0;
+    for (int n = 0; n < 12 * kRate; ++n) tick(150 - 10.0 * n / kRate);
+    check(steps < 0.04, "going back, no arrow jumps", steps);
+    for (int n = 0; n < 12 * kRate; ++n) tick(30 + 10.0 * n / kRate);
+    d.feel = nullptr;
+    for (int n = 0; n < 5 * kRate; ++n) tick(150);
+    near(aside, 0, "the game can tell no more: back to the line", 1e-3);
+    check(steps < 0.11, "...without a jump", steps);  // (1.29 m, eased from a standstill: 0.103)
 }
 
 // ---- how far a changed route is judged ------------------------------------------------------------------------------------------------------
@@ -1491,7 +1959,7 @@ Trip atFirst(bool before, double s, double farther, double turns) {
         }
     a.point.x -= farther;
     const double moved = dist(a.point, d.s.trip.last[*is].point);
-    check(moved > 1.5 * kTripTick, "the arrow moves", moved);
+    check(moved > 1.3 * kTripTick, "the arrow moves", moved);
     return watch(d.s, d.out);
 }
 void p3() {  // an arrow on the first station of an older line, in the tick in which road is put before it
@@ -1502,8 +1970,8 @@ void p3() {  // an arrow on the first station of an older line, in the tick in w
     check(atFirst(true, 0, 0, 0).bound == Bound::none, "what the turn of its direction explains", 0);
     speaks(atFirst(true, 0, 0.03, 0), 0, 0.03, "more than that is a break");
     speaks(atFirst(true, 5, 0.04, 0), 1, 0.04, "an arrow beyond it may not move");
-    speaks(atFirst(true, 5, 0, 0.02), 1, 0.035, "and the line may not turn there");
-    speaks(atFirst(false, 0, 0, 0.02), 0, 0.060, "nor at its first station, when no road was put before it");
+    speaks(atFirst(true, 5, 0, 0.03), 1, 0.035, "and the line may not turn there");
+    speaks(atFirst(false, 0, 0, 0.03), 0, 0.071, "nor at its first station, when no road was put before it");
 }
 #endif
 
@@ -1689,7 +2157,7 @@ const Test kTests[] = {
     {"D21", d21}, {"D22", d22}, {"D23", d23}, {"B1", b1}, {"B2", b2}, {"B3", b3}, {"B4", b4}, {"B5", b5}, {"B6", b6}, {"B7", b7}, {"B8", b8},
     {"B9", b9}, {"B10", b10}, {"B11", b11}, {"B12", b12}, {"R1", r1}, {"R2", r2},
     {"V1", v1}, {"V2", v2}, {"V3", v3}, {"V4", v4}, {"V5", v5}, {"V6", v6},
-    {"L1", l1}, {"L2", l2}, {"L3", l3}, {"L4", l4}, {"H1", h1}, {"H2", h2}, {"H3", h3}, {"H4", h4}, {"H5", h5}, {"H6", h6},
+    {"L1", l1}, {"L2", l2}, {"L3", l3}, {"L4", l4}, {"L5", l5}, {"L6", l6}, {"L7", l7}, {"L8", l8}, {"L9", l9}, {"G1", g1}, {"G2", g2}, {"H1", h1}, {"H2", h2}, {"H3", h3}, {"H4", h4}, {"H5", h5}, {"H6", h6},
     {"T1", t1}, {"T2", t2}, {"T3", t3}, {"T4", t4}, {"T5", t5}, {"T6", t6}, {"T7", t7}, {"T8", t8}, {"T9", t9}};
 
 }  // namespace

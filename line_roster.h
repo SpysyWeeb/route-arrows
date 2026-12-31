@@ -6,9 +6,10 @@
 //     k         an arrow's number in the row: it lies at station k x spacing. Not every place has an arrow: line_bends.h says which
 //     step      an arrow's strength in kSteps steps, 0: not seen
 //
-//     ends      the row goes from the first k beyond the passing point (the front and half an arrow) to the last one within the reach and
-//               on known road; with a memory of kNearBack at the near end and of kFarKeep arrows at the far one. An arrow that this keeps
-//               beyond the end of the known road leaves when that road gets longer, for it does not go on where the arrow lies
+//     ends      the row goes from the first k beyond the passing point (the front and half an arrow; the law may let it begin farther) to the
+//               last one within the reach and on known road; with a memory of kNearBack at the near end and of kFarKeep arrows at the far one.
+//               An arrow that this keeps beyond the end of the known road leaves when that road gets longer, for it does not go on where the
+//               arrow lies
 //     changes   another line, a new tail beyond sx and other values of Spacing, Wider On Straights and Only At Turns are a new generation each:
 //               an arrow of an older one leaves
 //     asked     only a place without an arrow is asked whether it has one. An arrow that is out stays until it passes, or a change takes it: what
@@ -39,9 +40,11 @@ struct Arrow {
     double station, born;
     bool leaves;              // it was given up, at `left`: it stops where it lies and fades there
     double left;
-    P3 point;                 // its z is the route's
+    P3 point;                 // by the law; its z is the route's
     P2 way;
     int32_t step, showed;     // its strength; the one it had when it left
+    P3 laid;                  // where it lies and which way it points: by the law, and clear of a wall beside the road (line_walls.h)
+    P2 aims;
 };
 
 struct Row {                  // the places of the row, from station lo x spacing on
@@ -70,12 +73,14 @@ struct Roster {
     int32_t made, waiting;                     // arrows made in this tick; places that have none yet
     bool laid;                                 // the row's ends are known
     double known;                              // the last station of the known road, once the row is laid
+    double begins;                             // the station from which on the row has arrows
     Row row;
 
     void start(Tables* t) {
         tables = t;
         ids = line = 0;
         gen = waiting = 0;
+        begins = 0.0;
         laid = false;
         gens.n = 0;
         drop();
@@ -98,17 +103,45 @@ struct Roster {
     void tail(double sx) {
         if (planted(kTailTakesAll)) sx = -std::numeric_limits<double>::infinity();
         while (gens.n && gens[gens.n - 1].from >= sx) --gens.n;
-        if (gens.n == kGensMost) {  // (the arrows of the oldest go with it, or they would leave right before the car)
-            for (Arrow& a : arrows)
-                if (a.gen == gens[0].gen) a.gen = gens[1].gen;
-            forget();
-        }
+        if (gens.n == kGensMost) join();
         gens.add({sx, ++gen});
+    }
+    // At t: what lies up to that station fades where it lies, and comes up anew. What was made in this tick nobody has seen yet
+    void anew(double upto, double t) {
+        if (gens.n == kGensMost && gens[1].from > upto) join();  // (else there would be one more than the table holds)
+        const Gen on = {upto, genAt(upto + 1e-6)};
+        const List<Gen, kGensMost> were = gens;
+        gens.n = 0;
+        gens.add({-std::numeric_limits<double>::infinity(), ++gen});
+        gens.add(on);
+        for (const Gen& g : were)
+            if (g.from > upto) gens.add(g);
+        int n = 0;
+        for (const int i : order) {
+            Arrow& a = arrows[i];
+            if (!a.leaves && a.station <= upto) {
+                if (a.born == t) {
+                    a.id = 0;
+                    continue;
+                }
+                a.leaves = true;
+                a.left = t;
+                a.showed = a.step;
+            }
+            order[n++] = i;
+        }
+        order.n = n;
     }
     // the two oldest generations become one
     void forget() {
         gens.cut(0);
         gens[0].from = -std::numeric_limits<double>::infinity();
+    }
+    // ...and the arrows of the oldest go with it, or they would leave right before the car
+    void join() {
+        for (Arrow& a : arrows)
+            if (a.gen == gens[0].gen) a.gen = gens[1].gen;
+        forget();
     }
     int32_t genAt(double station) const {
         int i = gens.n - 1;
@@ -119,9 +152,10 @@ struct Roster {
     // Is it an arrow of the road as it is now? `old`: what lies beyond this station is on another one
     bool stands(const Arrow& a, double old) const { return !a.leaves && a.line == line && a.gen == genAt(a.station) && a.station <= old; }
 
-    // now: the Moment. bends: which places have an arrow. station: the car's. first, last: the stations that may have one. end: the last one of
-    // the known road. game: the icons the game itself holds. refused: it had none to spare in the last tick
-    void tick(const Moment& now, const Bends& bends, double station, double first, double last, double end, int game, bool refused) {
+    // now: the Moment. bends: which places have an arrow. station: the car's. gap: m from the passing point to where the row begins. first, last:
+    // the stations that may have one. end: the last one of the known road. game: the icons the game itself holds. refused: it had none to spare in
+    // the last tick
+    void tick(const Moment& now, const Bends& bends, double station, double gap, double first, double last, double end, int game, bool refused) {
         made = waiting = 0;
         if (bends.changed) anew(line);
         const double spacing = row.spacing = bends.gap;
@@ -131,10 +165,10 @@ struct Roster {
             row.hi = std::min(row.hi, floored(end / spacing + 1e-9));
         }
         known = end;
-        const double passing = station + now.goneAt;
+        begins = station + now.goneAt + gap;
         const int allowed = std::max(std::min(kIcons - kSpare - game, kRecordsMost), 0);
         bool wants[kPlacesMost] = {};
-        ends(passing, first, last, std::min(kLineMost, allowed), bends, old, wants);
+        ends(begins, first, last, std::min(kLineMost, allowed), bends, old, wants);
         tables->use(kGensTable, gens.n);
         while (gens.n > 1 && gens[1].from < row.lo * spacing) forget();  // a fork that the row has passed
 
@@ -149,7 +183,7 @@ struct Roster {
                 a.left = now.t;
                 a.showed = low ? 0 : a.step;
             }
-            a.step = strength(a, now, passing);
+            a.step = strength(a, now);
             if (!a.leaves) have[a.k - row.lo] = true;
             if (!a.leaves || a.step) order[n++] = i;
             else a.id = 0;
@@ -163,7 +197,7 @@ struct Roster {
             if (have[k - row.lo] || !wants[k - row.lo]) continue;
             const double s = k * spacing;
             if (made < most && (free-- > 0 || takeLeaving(station, s - station))) {
-                make(now, k, s, passing);
+                make(now, k, s);
             } else {
                 most = 0;  // (nor is there a record for one beyond it)
                 ++waiting;
@@ -215,7 +249,7 @@ struct Roster {
         return true;
     }
 
-    void make(const Moment& now, int k, double station, double passing) {
+    void make(const Moment& now, int k, double station) {
         int i = 0;
         while (arrows[i].id) ++i;  // (there is one: fewer than kRecordsMost are in use)
         Arrow& a = arrows[i];
@@ -226,15 +260,15 @@ struct Roster {
         a.k = k;
         a.station = station;
         a.born = now.t;
-        a.step = strength(a, now, passing);
+        a.step = strength(a, now);
         order.add(i);
         ++made;
     }
 
     // in steps: the least of the ramps
-    int strength(const Arrow& a, const Moment& now, double passing) const {
+    int strength(const Arrow& a, const Moment& now) const {
         if (!a.leaves) {
-            const double place = (a.station - passing) / kFadeAhead, rise = std::max((now.t - a.born) / kArrowRise, 1.0 / kSteps);
+            const double place = (a.station - begins) / kFadeAhead, rise = std::max((now.t - a.born) / kArrowRise, 1.0 / kSteps);
             if (planted(kProductOfRamps)) return steps(clamp(place, 0.0, 1.0) * std::min(rise, 1.0));
             return std::min(steps(place), steps(rise));
         }

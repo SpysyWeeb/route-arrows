@@ -1,7 +1,7 @@
 // Sideways law A in the world: where station s of the line lies now. Every change turns the line that is shown into a new whole line,
 // along a front that starts at the car.
 //
-// A whole line is the route as it lay after a change, and the lead on it with the car where it is now:
+// A whole line is the route as it lay after a change, and the chain on it (line_lead.h) with the car where it is now:
 //
 //     shown_0(s, t) = line_0(s, t)
 //     shown_n(s, t) = shown_(n-1)(s, t) + share_n(s, t) x ( line_n(s, t) - shown_(n-1)(s, t) )     for the changes still being paid
@@ -33,8 +33,8 @@ constexpr Movement kMovements[] = {    // a move of the route, by the row Lane C
 };
 constexpr Movement kOnWater = {0.60, 1.00, 200.0, 1.00, 0.0, 0.0};       // a move there, whatever the row says: the game lays a boat's route
                                                                          // anew every 1 to 2 s
-constexpr Movement kLeadStep = {0.30, kNoLimit, 200.0, 1.00, 0.0, 0.0};  // the lead alone: the car taken up, let go, its place stepped, a
-                                                                         // decision point
+constexpr Movement kLeadStep = {0.30, kNoLimit, 200.0, 1.00, 0.0, 0.0};  // the chain alone: its end stepped, or it came on or went off less
+                                                                         // than kOverAtOnce aside
 constexpr double kPayAMetre = 0.05;    // s
 constexpr double kWaveSlope = 0.20;    // the steepest a front may stand along the road, metres sideways a metre
 constexpr double kKeepAhead = 2.0 / 3; // a front that is less than this share of its lead ahead of the car runs faster from here on
@@ -42,31 +42,9 @@ constexpr double kBackWithin = 0.6, kBackShare = 0.4, kBackTime = 0.3;  // a mov
                                        // share of it, is taken back: what has moved of it returns in the last, s
 constexpr double kNothing = 0.01;      // m: a change under this everywhere in the reach is no event
 constexpr double kHurryLeast = 0.05;   // s: a line that would be this late before a decision point hurries
-constexpr double kParted = 1.5;        // m from one sample to the next, and more: the road steps aside there, from the old one to the new one, while a new
-                                       // tail waits
-
-// ---- places on one whole line ---------------------------------------------------------------------------------------------
-struct Lies { P3 at; P2 way; };
-// The direction at sample i for the lead, which lies square to it: wayAt()'s; but where the road steps aside right behind it, by the samples before
-// it alone. Else an arrow with a lead would swing aside with the step, and back in the tick in which the new tail closes it
-inline P2 leadWayAt(const Spine& l, int i) {
-    const bool ends = !planted(kLeadSwings) && 0 < i && i + 1 < l.n && dist(l.q[i], l.q[i + 1]) >= kParted;
-    return wayAt(ends ? Spine{l.q, l.lo, i + 1, l.final} : l, i);
-}
-// the place at station s and the direction there, which turns evenly from sample to sample. way: the direction at a sample
-inline Lies lies(const Spine& l, double s, P2 (*way)(const Spine&, int) = wayAt) {
-    const double k = s - l.lo;
-    const int i = std::min(std::max(floored(k), 0), l.n - 2);
-    const double u = k - i, v = clamp(u, 0.0, 1.0);
-    const P3 &a = l.q[i], &b = l.q[i + 1];
-    const P2 d = way(l, i);
-    if (u == 0) return {a, d};
-    const P2 e = way(l, i + 1);
-    const double x = d.x + v * (e.x - d.x), y = d.y + v * (e.y - d.y);
-    double m = std::hypot(x, y);
-    if (m == 0) m = 1e-9;
-    return {{a.x + u * (b.x - a.x), a.y + u * (b.y - a.y), a.z + v * (b.z - a.z)}, {x / m, y / m}};
-}
+constexpr int kNarrow = 100;           // m beyond a line's end: a bend there may be too tight for the way beside it (line_lead.h's kTight)
+constexpr double kOverAtOnce = 1.0;    // m: the chain comes on, or goes off, farther aside than this only while no arrow lies on it
+constexpr double kOpens = 0.4;         // s in which the row's beginning goes from the car to the chain's end, or back
 
 // The line `own` as far as it holds: from its first station up to station `known`. Before and beyond that it runs beside the line `after` at
 // the distance, along and across, that the two have there. Its lane steps, seas and decision points stay its own. car: its station. When there
@@ -96,7 +74,7 @@ inline Ref beside(Pool& pool, Ref own, double known, Ref after, double car) {
 
     int lo = before ? b.lo : a.lo, hi = beyond ? b.hi() : a.hi();
     window(lo, hi, &car);
-    // Its own next sample stays, where it is one of the same road: with it the direction at `last`, and so what the lead does there
+    // Its own next sample stays, where it is one of the same road: with it the direction at `last`, and so where the chain lies there
     const bool next = beyond && lo <= last && last < a.hi() && dist(a.q[last - a.lo], a.q[last + 1 - a.lo]) < kParted;
     const Ref ref = pool.take();
     Shown& out = pool[ref];
@@ -113,11 +91,11 @@ inline Ref beside(Pool& pool, Ref own, double known, Ref after, double car) {
 }
 
 struct Whole {        // one whole line
-    Ref own;          // the line the Route keeper gave: the lead keeps to it
+    Ref own;          // the line the Route keeper gave: the chain keeps to it
     Ref shown;        // the same carried on: what it has once shown stays, and at both ends new road is added beside the line after it
     double known;     // the last station up to which `shown` holds: its last final one, or a fork
     Place place;      // the car on it
-    bool leads;       // it has a lead
+    bool leads;       // the car is hooked to it
     Lead lead;
 
     P3 at(const Pool& pool, double s) const {
@@ -126,6 +104,20 @@ struct Whole {        // one whole line
         return {l.at.x - by * l.way.y, l.at.y + by * l.way.x, l.at.z};
     }
 };
+
+// The line cannot go over to `to`: beyond its end it would run beside it round the inside of a bend too tight for that. Beside a narrow U-turn
+// the way out would lie on the way back
+inline bool narrow(const Pool& pool, const Whole& line, Ref to) {
+    const Spine a = pool[line.shown].spine(), b = pool[to].spine();
+    const int last = floored(line.known);
+    if (!(std::max(a.lo, b.lo) < last && last < std::min(a.hi() + 1, b.hi()))) return false;
+    const P3 &p = a.q[last - a.lo], &q = b.q[last - b.lo];
+    const P2 d = b.dir(last - 0.5);
+    const double left = d.x * (p.y - q.y) - d.y * (p.x - q.x);
+    for (int s = last + 1; s <= std::min(last + kNarrow, b.hi()); ++s)
+        if (left * bendAt(b, s) > kTight) return true;
+    return false;
+}
 
 // ---- a change being paid --------------------------------------------------------------------------------------------------
 struct Change {       // what is shown turns into the line after this change
@@ -137,7 +129,7 @@ struct Change {       // what is shown turns into the line after this change
     double together;  // 1: all arrive when the last one does, 0: each takes `pay` and no more
     double land;      // when the front reaches the last place that moves
     double way;       // m, the largest way an arrow has to go
-    bool moved;       // a move of the route, not a step of the lead alone
+    bool moved;       // a move of the route, not a step of the chain alone
     bool taken;       // it was taken back, at `back`
     double back;
 
@@ -174,22 +166,29 @@ struct Law {          // of one line of the Route keeper: another road is anothe
 
     Pool* pool;
     bool there;       // there is a line
+    bool begins;      // ...and nothing of it was shown yet
     List<Whole, kLinesMost> lines;       // those still in use, the oldest first. A place that is given up names no line any more
     List<Change, kChangesMost> changes;  // changes[i] turns what lines[0..i] show into lines[i + 1]
     List<Hurry, kHurriesMost> hurries;
     double gained;    // s by which the hurries that are over have set the clock ahead
-    bool waits;       // the line is to be another one and that is not booked: behind a tick only while the table of changes is full
+    bool waits;       // the line is to be another one and that is not booked: behind a tick only while the table of changes is full, or `still`
     bool booked;      // a change was booked in this tick: the last one
+    double fades;     // the car was found again in this tick, or no arrow can go over to the new road: up to this station all fade and come up
+                      // anew (Roster::anew); else -infinity
+    double gap;       // the row begins so many metres beyond the passing point: 0 while the line is led, or not to be led at all. While the car
+                      // is not hooked on it begins where the chain would end
+    bool still;       // the chain is to go off, but arrows lie on it: until they are gone it stays as it was
     double t;
     bool lead;        // the row Lead Me Back: is the line led to the car
     int32_t lane;     // the row Lane Changes: how it moves over when the route does
-    Track track;      // is the car on the line: for the lead,
-    Track onRoad;     // ...and for the Route keeper: farther aside than the lead goes the car still vouches for a wide move of its road
+    Track track;      // is the car on the line: for the chain,
+    Track onRoad;     // ...and for the Route keeper, where it vouches for a wide move of its road
     bool wet;         // the car is on the sea: no lead, and no way back to a lane
     Ref seen;         // the Route keeper's line of the last tick
 
     // this tick's
-    double nose, speed, reach;
+    Moment car;
+    double speed, reach;
     Row row;          // where the arrows are
 
     void start(Pool* p) {
@@ -203,18 +202,21 @@ struct Law {          // of one line of the Route keeper: another road is anothe
     }
     // no line: none of the pool is named
     void drop() {
-        there = waits = booked = lead = wet = false;
+        there = begins = waits = booked = lead = wet = still = false;
         lines.n = changes.n = hurries.n = lane = 0;
-        gained = t = 0.0;
-        track.start(kTrackKeep);
-        onRoad.start(kKeep);
+        gained = t = gap = 0.0;
+        fades = -kNoLimit;
+        track.start(kHook);
+        onRoad.start(kRoads);
         seen = kNone;
         for (Whole& l : lines.at) l.own = l.shown = kNone;
     }
-    // another road
+    // another road. The chain may stay on: see Track::again()
     void begin(Ref line, const Place& place) {
+        const Track was = track;
         drop();
-        there = true;
+        track = was;
+        there = begins = true;
         seen = line;
         Lead none;
         none.start();
@@ -229,19 +231,20 @@ struct Law {          // of one line of the Route keeper: another road is anothe
         return out;
     }
 
-    // -- a tick: the news, the lines in use, the lead and the bend of each
+    // -- a tick: the news, the lines in use, the chain of each
     // line: the Route keeper's. on: the car on it. news: the tick's. itsLead, itsLane: the rows Lead Me Back and Lane Changes. itsRow: where the
     // arrows are. again: the tripwire runs the last tick's law once more, and `tracked` stays as it was
     void tick(const Moment& now, Ref line, const OnLine& on, const NewsList& news, bool itsLead, int32_t itsLane, double itsReach, const Row& itsRow,
               bool again = false) {
         t = now.t;
-        nose = now.nose;
+        car = now;
         speed = on.motion->speed;
         lead = itsLead;
         lane = itsLane;
         reach = itsReach;
         row = itsRow;
         booked = false;
+        fades = -kNoLimit;
         const Shown& shown = (*pool)[line];
         const double station = on.place.station;
         const bool found = news.find(What::foundAgain);
@@ -251,28 +254,46 @@ struct Law {          // of one line of the Route keeper: another road is anothe
         seen = line;
 
         // is the car on the line, and led
-        const bool had = track.tracked;
-        for (Track* const of : {&track, &onRoad}) {
-            if (found) of->lose();
-            if (!again) of->tick(now, on.place, speed);
+        if (begins || found) {
+            track.again(now, on.place);
+            onRoad.lose();
         }
-        if (had && !track.tracked)  // let go: every line's lead stands still
-            for (Whole& l : lines) l.lead.still = true;
+        if (!again)
+            for (Track* const of : {&track, &onRoad}) of->tick(now, on.place, speed);
         const double at = clamp(station, shown.lo, shown.spine().hi());  // (a boat just before the first sample is on that sea too)
         wet = false;
         for (const Stretch& w : shown.seas) wet = wet || (w.from <= at && at <= w.to);
-        const bool leads = track.tracked && lead && !now.onFoot && !wet;
+        const bool led = lead && !now.onFoot && !wet, anew = begins;
+        const bool wanted = led && track.tracked && (begins || found || !still);
+        bool leads = wanted;
+        still = false;
 
         // what the line is to be
         if (tail)
             for (Whole& l : lines) l.known = std::min(l.known, tail->sx);
-        if (fresh) carryOn(line, station);
+        bool tight = false;
+        for (const Whole& l : lines) tight = tight || (fresh && narrow(*pool, l, line));
+        if (tight) {  // no arrow goes over: all fade where they lie, and come up anew
+            for (const Whole& l : lines) fades = std::max(fades, l.known);
+            giveUp(0, changes.n, 0);
+            lines[0] = {line, line, double(shown.final), on.place, leads, {}};
+        } else if (fresh) {
+            carryOn(line, station);
+        }
+        if (begins) {
+            lines[lines.n - 1].leads = leads;
+        } else if (found && fades == -kNoLimit) {
+            foundAgain(leads, station);
+        } else if (leads != lines[lines.n - 1].leads) {
+            leads = overTo(leads);
+        }
+        begins = false;
         const Whole& newest = lines[lines.n - 1];
         waits = waits || fresh || leads != newest.leads || on.place.serial != newest.place.serial;
-        for (Whole& l : lines) l.lead.settle(planted(kTurnUnbooked) ? shown : (*pool)[l.own], l.place, nose, speed, l.leads);  // (each on its own road)
-        if (waits) {
-            Whole next = {line, line, double(shown.final), on.place, leads, newest.lead.anew(on.place.side)};
-            next.lead.settle(shown, next.place, nose, speed, leads);
+        settle(planted(kTurnUnbooked));
+        if (waits && !still) {
+            Whole next = {line, line, double(shown.final), on.place, leads, {}};
+            next.lead.settle(shown, next.place, now, speed, leads);
             if (differ(next, newest) < kNothing || (planted(kLeadUnbooked) && apart(next, newest) < kNothing)) {
                 // taken over as it is, whatever is still being paid
                 lines[lines.n - 1] = next;
@@ -284,8 +305,64 @@ struct Law {          // of one line of the Route keeper: another road is anothe
             }
         }
         const bool comes = own(on.place, *on.motion) > 0 && !wet;  // (a car that goes away from a decision point does not come to it)
-        hurry(comes ? toPoint(shown.turns, station + nose) : Room{});
+        hurry(comes ? toPoint(shown.turns, station + now.nose) : Room{});
         goOn(station);
+        beginRow(led && !wanted, leads != wanted, anew);
+    }
+
+    // each line's chain, on its own road: a bend or a decision point that came with a new tail is the next line's
+    void settle(bool onTheNewest = false) {
+        if (still) return;
+        for (Whole& l : lines) l.lead.settle((*pool)[onTheNewest ? seen : l.own], l.place, car, speed, l.leads);
+    }
+
+    // The car was found again at `station`. The arrows on the chain do not go over there: they fade where they lie, and others come up where it lies
+    // from now on
+    void foundAgain(bool leads, double station) {
+        chainsEnd(fades);  // (as the last tick showed it)
+        for (Whole& l : lines) {
+            const Spine spine = (*pool)[l.shown].spine();
+            l.leads = leads;
+            l.place = seenFrom(spine, footFrom(spine, station, car.at), car.at);
+        }
+        settle();
+        chainsEnd(fades);
+    }
+    void chainsEnd(double& most) const {
+        for (const Whole& l : lines)
+            if (l.lead.chain.n) most = std::max(most, l.lead.over());
+    }
+
+    // The chain is to come on, or to go off -> whether the line is led in this tick. While no arrow lies on it nobody sees that; near the line it is a
+    // change as any other; else it waits for beginRow(), and one that is to go off lies still until then
+    bool overTo(bool leads) {
+        if (leads) settle();
+        double apart = 0.0;
+        for (const Whole& l : lines) apart = std::max(apart, l.lead.apart);
+        if (row.last >= row.lo && row.lo * row.spacing < over()) {
+            if (apart <= kOverAtOnce) return leads;
+            still = !leads;
+            return lines[lines.n - 1].leads;
+        }
+        for (Whole& l : lines) l.leads = leads;
+        return leads;
+    }
+    // the station from which on no arrow hangs on the car, whichever line it goes by
+    double over() const {
+        double out = -kNoLimit;
+        for (const Whole& l : lines) out = std::max(out, l.lead.over());
+        return out;
+    }
+
+    // Where the row begins in the next tick. away: the car is not hooked on. switches: the chain is to come on or go off: at its end. anew: nothing of
+    // the line was shown yet: it is there at once
+    void beginRow(bool away, bool switches, bool anew) {
+        const Whole& newest = lines[lines.n - 1];
+        const double passing = newest.place.station + car.goneAt, ends = over();
+        const double due = std::max((switches ? ends : away ? newest.lead.away((*pool)[newest.own].turns) : passing) - passing, 0.0);
+        const double most = anew || fades > -kNoLimit ? kNoLimit : std::max(ends - passing, gap) * car.dt / kOpens;
+        gap += clamp(due - gap, -most, most);
+        if (anew && gap > 0) fades = passing + gap;  // (what was made in this tick nearer than that nobody has seen)
     }
 
     // the car on every line in use, without this tick's news
@@ -381,7 +458,7 @@ struct Law {          // of one line of the Route keeper: another road is anothe
         booked = true;
     }
 
-    // The line has to be on the route before the car comes to a decision point: the changes' clock runs ahead, on the bend's own shape, so far
+    // The line has to be on the route before the car comes to a decision point: the changes' clock runs ahead, on the shape of a front, so far
     // that all is paid in time. When the table is full it is asked again in the next tick
     void hurry(const Room& room) {
         while (hurries.n && t > hurries[0].at + hurries[0].over) {

@@ -24,12 +24,12 @@ import zipfile
 # The ViceHook release that the with-ViceHook zip carries. To raise it, after Route Arrows was tried on that release:
 # set its version and URL and the two hashes its release page gives (the zip's and bin\ViceHook.dll's), then name
 # the new version in README.md and THIRD-PARTY-NOTICES.txt (this script refuses to run until they do).
-VICEHOOK_VERSION = "0.14.0"
-VICEHOOK_URL = "https://github.com/0x000NULL/vicehook/releases/download/v0.14.0/ViceHook-0.14.0-windows-x64.zip"
-VICEHOOK_ZIP_SHA256 = "c49565a51da332bc838ce322700faa8c8259f4898b311d6ed2ce27e52a61a6f4"
-VICEHOOK_DLL_SHA256 = "db1dd0e7248a0ffa6cf22029a7b07bd73363ca6309f4d92b6ab5569efecaf8bc"
+VICEHOOK_VERSION = "0.38.1"
+VICEHOOK_URL = "https://github.com/0x000NULL/vicehook/releases/download/v0.38.1/ViceHook-0.38.1-windows-x64.zip"
+VICEHOOK_ZIP_SHA256 = "7c1ad35883c9d06b59e9238a6772ce161a09c485adcce8e7097673f35210977e"
+VICEHOOK_DLL_SHA256 = "6a316d709d0207e884f69c271c27beea58dcdbaa067037e064df015cda14ca65"
 
-ZIP_DATE = (2026, 12, 28, 0, 0, 0)  # every member's date, so that two runs give the same bytes
+ZIP_DATE = (2026, 12, 30, 0, 0, 0)  # every member's date, so that two runs give the same bytes
 DOWNLOAD_TIMEOUT = 60  # seconds the download may wait for data
 
 ROOT = os.path.dirname(os.path.abspath(__file__))

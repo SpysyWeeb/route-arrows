@@ -3720,6 +3720,40 @@ static void checkBeatHeld() {
     CHECK(beatHeld(h, true, true, 63.0) && !beatHeld(h, false, false, 63.0));
 }
 
+// beatRuns: a beat that comes down runs, at 20 and at 240 reads a second; one that stands is none after kBeatStands and not
+// before, however it began, and runs again with the first change; the time of a pause does not count, that of reads does.
+static void checkBeatRuns() {
+    using namespace probe;
+    CHECK(kBeatStands == 0.25 && kBeatReadMost == 0.1);
+    for (double rate : {20.0, 60.0, 240.0}) {
+        BeatPace p;
+        double t = 5;
+        Beat b{true, 0.46, 130, 1};
+        for (int k = 0; k < 5 * int(rate); ++k, t += 1 / rate) {
+            b.toNext -= 1 / rate;
+            if (b.toNext < 0) b.toNext += 60.0 / 130, b.inBar = b.inBar % 4 + 1;
+            CHECK(beatRuns(p, b, t));
+        }
+        const double since = t - 1 / rate;  // read last while it ran
+        for (int k = 0; k < 6 * int(rate); ++k, t += 1 / rate) {
+            const double stood = t - since;
+            const bool runs = beatRuns(p, b, t);
+            if (std::fabs(stood - kBeatStands) > 1e-6) CHECK(runs == (stood < kBeatStands));
+        }
+        b.toNext += 0.001;
+        CHECK(beatRuns(p, b, t));
+    }
+    BeatPace p;
+    const Beat b{true, 0.2, 100, 3};
+    CHECK(beatRuns(p, b, 1.0) && beatRuns(p, b, 61.0) && p.stood == kBeatReadMost);  // a minute of pause between two reads
+    CHECK(beatRuns(p, b, 61.1) && !beatRuns(p, b, 61.2));
+    Beat other = b;
+    other.inBar = 4;
+    CHECK(beatRuns(p, other, 61.3) && p.stood == 0);
+    other.bpm = 101;
+    CHECK(beatRuns(p, other, 61.4) && p.stood == 0 && beatRuns(p, other, 61.0) && p.stood == 0);
+}
+
 // A road's normal: of unit length, a little off it, and pointing up; and where an arrow is gone.
 static void checkRoadNormal() {
     using namespace probe;
@@ -3761,6 +3795,7 @@ int main() {
     checkClockTo();
     checkMusicFallback();
     checkBeatHeld();
+    checkBeatRuns();
 
     // The gap before a step, and the colour presets.
     checkGap();

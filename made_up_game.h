@@ -113,6 +113,18 @@ void world() {
     }
 }
 
+// a wall 0.6 m to the left of the road: how many icons beside it are too near to it, or how many there are
+constexpr float kWallFrom = 30, kWallTo = 140, kWallAt = 0.6f;
+double g_hitAt[2];  // of the last line, y: 0 none
+int besideWall(bool near) {
+    int n = 0;
+    for (int i = 0; i < kIconSlots; ++i) {
+        const float *place = &at<float>(slotAt(i), kIconPlace), x = place[0], y = place[1];
+        n += at<uint8_t*>(slotAt(i), 0) && 85 <= x && x <= 115 && y < 6 && (!near || y > kWallAt - 1.25f);  // (6: the way back)
+    }
+    return n;
+}
+
 // what the game's natives answer, for a car at x on the road that drives along it
 void answerNative(uint64_t id, const uint64_t* given, uint64_t* answers, float x, bool paused) {
     const auto answer = [&](float a, float b) { const float v[4] = {a, b, 0, 0}; std::memcpy(answers, v, sizeof v); };
@@ -127,6 +139,21 @@ void answerNative(uint64_t id, const uint64_t* given, uint64_t* answers, float x
         std::memset(reinterpret_cast<void*>(given[2]), 0, sizeof(float));
         std::memcpy(reinterpret_cast<void*>(given[3]), up, sizeof up);
         answers[0] = 1;
+    }
+    if (id == kRayNatives[R_LINE].id && given[4] == 1 && given[7] == 7) {  // from, to, what counts, the one it passes through, 7
+        float from[2], to[2];
+        std::memcpy(from, &given[0], sizeof from);
+        std::memcpy(to, &given[2], sizeof to);
+        const bool hits = kWallFrom <= from[0] && from[0] <= kWallTo && (from[1] < kWallAt) != (to[1] < kWallAt);
+        g_hitAt[0] = from[0];
+        g_hitAt[1] = hits ? kWallAt : 0;
+        answers[0] = 9;
+    }
+    if (id == kRayNatives[R_RESULT].id && given[0] == 9) {
+        const float end[3] = {float(g_hitAt[0]), float(g_hitAt[1]), 0.5f};
+        *reinterpret_cast<uint32_t*>(given[1]) = g_hitAt[1] != 0;
+        std::memcpy(reinterpret_cast<void*>(given[2]), end, sizeof end);
+        answers[0] = 2;
     }
 }
 

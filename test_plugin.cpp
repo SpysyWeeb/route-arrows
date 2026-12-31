@@ -35,6 +35,10 @@ void frame() {
         check(icons(1) >= 30, "shown whole, all but those at the ends", icons(1));
         check(coloured(), "the icons' kind has our colour", 0);
     }
+    if (g_frame == 120) {
+        check(besideWall(false) >= 6, "arrows beside the wall", besideWall(false));
+        check(besideWall(true) == 0, "too near to the wall", besideWall(true));
+    }
     // Every row, from the menu to the engine, with values that tell each kind of route from the two others: a row with two of them takes two rounds.
     // Behind them the waypoint's rows have the values they come with
     const bool sets = g_frame == 200 || g_frame == 210, looks = g_frame == 202 || g_frame == 212;

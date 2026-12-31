@@ -41,10 +41,10 @@ namespace {
 
 // ---- this game build ------------------------------------------------------------------------------------------------
 constexpr uint32_t kBuild = 1794606036u;
-constexpr char kVersion[] = "0.10.0";  // the menu's and the log banner's
+constexpr char kVersion[] = "0.10.1";  // the menu's and the log banner's
 // The design this build carries out: it tells the builds of one version apart in the log (the banner's and the height
 // log's line at a start only).
-constexpr char kBuildStamp[] = "115";
+constexpr char kBuildStamp[] = "119";
 constexpr uintptr_t kGpsPtrRva = 0x7BC7E88, kGpsManagerRva = 0x7457D40;
 // Slot array pointer in the GPS manager; point count and points (x, y, z, w floats) in a slot; the byte that says how
 // the game plans the slot's route: kGpsThroughPoints, through a list of points, is a race's (its checkpoints).
@@ -61,7 +61,8 @@ constexpr int kGpsSlotsMost = 8;  // a count beyond this is not believed
 // it out for the track from its audio update: its address is the 8-byte value at kRadioPtrRva (0 before the game has
 // made it). In it, for this build: the number of radio stations (int, what GET_NUM_UNLOCKED_RADIO_STATIONS returns),
 // the seconds to the next beat and the beats a minute (floats), the beat in the bar (int, 1 to 4), and a byte that is
-// 1 while those three are current (else they are stale). Read from the program and seen in the running game.
+// 1 while those three are current. With the radio off it can stay 1 while they stand still (probe::beatRuns). Read from
+// the program and seen in the running game.
 constexpr uintptr_t kRadioPtrRva = 0xAB5CDF8;
 constexpr uintptr_t kRadioStations = 0x964, kRadioToNext = 0x968, kRadioBpm = 0x96C, kRadioInBar = 0x970,
                     kRadioCurrent = 0x974;
@@ -94,6 +95,13 @@ const NativeId kStationsNative = {0xAF1FE2180E9DF134ull, "GET_NUM_UNLOCKED_RADIO
 // Which way the car points (forwardOf). Out of the guard's table too: without it the arrow engine goes by how the car
 // moves.
 const NativeId kForwardNative = {0xA44F6468DBED263Full, "GET_ENTITY_FORWARD_VECTOR"};
+// The two that tell what a line hits, for feelWalls. Out of the guard's table too: without them the arrows lie on the
+// route even where that runs along a wall.
+enum RayNat { R_LINE, R_RESULT, R_COUNT };
+const NativeId kRayNatives[R_COUNT] = {
+    {0x5CE1AA79C886F927ull, "START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE"},
+    {0xAEF704E212175383ull, "GET_SHAPE_TEST_RESULT"},
+};
 
 // ---- state ------------------------------------------------------------------------------------------------------------
 HMODULE g_module = nullptr;
@@ -144,8 +152,10 @@ constexpr double kBeatSayEvery = 2.0;  // seconds: a line about the beat at most
 // native (0: not asked yet, 1: it has, -1: it has not).
 uint64_t g_radioAt = 0;
 bool g_radioOk = false;
+probe::BeatPace g_beatPace;  // whether the beat it gives runs
 int g_stationsNative = 0;
 bool g_hasForward = false;  // whether the game has the forward vector: asked once, as the arrows start
+bool g_canFeel = false;     // ...and the two that tell what a line hits
 // The preset the chevron kind holds for this run of the arrows (colours, no kick): an index into probe::kIconPresets, or
 // -1 while it holds the game's own (the race's pink, with the kick).
 int g_kindHolds = -1;
@@ -328,6 +338,21 @@ bool groundAt(float x, float y, float fromZ, float* z, probe::V3* n) {
     return std::isfinite(*z);
 }
 
+// How far it is from `from` to the first of the map's own things that the line to `to` hits: false when it hits nothing.
+// 1: the map alone, no cars and nobody. The last number of the first call and the result (2: it is there) are as
+// Kerosene uses them. Each buffer has room for a vector written with each float in eight bytes.
+bool lineHits(const Vector3& from, const Vector3& to, const Entity& but, double* metres) {
+    const int test = vh::invoke<int>(kRayNatives[R_LINE].id, from, to, 1, but, 7);
+    alignas(16) uint64_t hit[2] = {}, end[4] = {}, normal[4] = {}, entity[2] = {};
+    const uint32_t state = vh::invoke<uint32_t>(kRayNatives[R_RESULT].id, test, reinterpret_cast<Any>(hit), reinterpret_cast<Any>(end),
+                                                reinterpret_cast<Any>(normal), reinterpret_cast<Any>(entity), FALSE);
+    if (state != 2 || !(hit[0] & 0xFF)) return false;
+    float at[3];
+    memcpy(at, end, sizeof at);
+    *metres = std::hypot(double(at[0]) - from.x, double(at[1]) - from.y);
+    return std::isfinite(*metres);
+}
+
 // ---- the music's beat -----------------------------------------------------------------------------------------------
 // The beat of the music that can be heard, from the game's radio object: true with a beat that is sound
 // (probe::beatSound). Called only while the Pulse row in effect is Follows Music, so with any other choice nothing
@@ -376,7 +401,7 @@ bool readBeat(probe::Beat* out) {
     out->toNext = toNext;
     out->bpm = bpm;
     out->inBar = inBar;
-    return probe::beatSound(*out);
+    return probe::beatSound(*out) && probe::beatRuns(g_beatPace, *out, nowSec());
 }
 
 // The log's line about the music's beat while the Pulse row in effect is Follows Music: when the beat comes, goes,

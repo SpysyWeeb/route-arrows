@@ -20,7 +20,7 @@
 //                  nothing. Where the route rises out of it, a ground under the still surface is the sea's bed: nothing is found
 #pragma once
 
-#include "line_law.h"
+#include "line_walls.h"
 
 namespace line {
 
@@ -173,7 +173,10 @@ struct Heights {
             if (records[i].id != a.id) records[i].start(a.id);
             int n = wants.n++;
             for (; n && wants[n - 1].station > a.station; --n) wants[n] = wants[n - 1];
-            wants[n] = {i, a.station, a.point, law.changes.n ? newest.at(*law.pool, a.station) : a.point, a.way};
+            P3 goes = law.changes.n ? newest.at(*law.pool, a.station) : a.point;
+            goes.x += a.laid.x - a.point.x;  // (what the walls add is the same there)
+            goes.y += a.laid.y - a.point.y;
+            wants[n] = {i, a.station, a.laid, goes, a.aims};
         }
     }
 
